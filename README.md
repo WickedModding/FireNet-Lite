@@ -22,10 +22,9 @@
 - Chat and voice chat
 
 ## Manual Installation
-1. Make sure you have **BepInEx 5** installed for ULTRAKILL.
-2. Download `FireNet.dll` from the latest release.
-3. Drop `FireNet.dll` into your `BepInEx/plugins` folder.
-4. Launch ULTRAKILL.
+1. Download `FireNet.dll` from the latest release (or install via [Thunderstore](https://thunderstore.io/c/ultrakill/p/xzxADIxzx/Jaket/).
+2. Drop `FireNet.dll` into your `BepInEx/plugins` folder.
+3. Launch ULTRAKILL.
 
 ## AngryLevelLoader
 1. Install **AngryLevelLoader** alongside **FireNet Lite**.
