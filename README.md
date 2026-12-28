@@ -12,8 +12,6 @@
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/main/FireNet%20Poster.png" width="750" />
 </p>
 
----
-
 ## Features
 - Player movement, animations, custom skins, and bullets
 - Weapons, coins, whiplash, and PvP
