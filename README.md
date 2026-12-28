@@ -22,7 +22,7 @@
 - Chat and voice chat
 
 
-## AngryLevelLoader (Custom Levels)
+## AngryLevelLoader
 1. Install **AngryLevelLoader** alongside **FireNet Lite**.
 2. Create or join a lobby as usual.
 3. Pick any custom level in AngryLevelLoader.
