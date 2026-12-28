@@ -32,3 +32,4 @@
 2. Create or join a lobby as usual.
 3. Pick any custom level in AngryLevelLoader.
 
+> this mod have bugs
