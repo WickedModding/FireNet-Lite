@@ -6,7 +6,6 @@
 
 <p align="center">
   <b>FireNet Lite</b> - an ULTRAKILL LAN multiplayer mod for playing with friends (supports 2+ players).<br>
-  <i>Expect some bugs, sync isn't quite 100% yet.</i>
 </p>
 
 <p align="center">
