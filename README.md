@@ -1,4 +1,4 @@
-<h1 align="center"># FireNet Lite</h1>
+<h1 align="center">FireNet Lite</h1>
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/main/FireNet-Logo.png" alt="FireNet Lite Logo" width="180" />
