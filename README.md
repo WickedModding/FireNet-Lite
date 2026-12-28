@@ -8,11 +8,9 @@
   <b>FireNet Lite</b> - an ULTRAKILL LAN multiplayer mod for playing with friends (supports 2+ players).
 </p>
 
-<p align="center">
-  <img src="https://demolab.com." alt="Note: This mod has bugs, and sync is not 100% yet." />
-</p>
-
-
+<h3 align="center">
+  <sub><b>Note:</b> This mod has bugs, and sync is not 100% yet.</sub>
+</h3>
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/refs/heads/main/FireNet%20Poster.png" width="750" />
