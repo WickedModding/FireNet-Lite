@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <b>FireNet Lite</b> — an ULTRAKILL LAN multiplayer mod for playing with friends (up to 8 players).<br>
+  <b>FireNet Lite</b> - an ULTRAKILL LAN multiplayer mod for playing with friends (up to 8 players).<br>
   Made with ♡ by Wicik, WickedModding :3
 </p>
 
