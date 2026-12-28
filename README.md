@@ -11,3 +11,8 @@
 <p align="center">
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/refs/heads/main/FireNet%20Poster.png" width="750" />
 </p>
+
+<p align="center">
+  <b>Note:</b> This mod has bugs, and sync is not 100% yet.
+</p>
+
