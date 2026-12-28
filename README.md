@@ -21,6 +21,11 @@
 - Secret levels, Cybergrind, Sandbox, and AngryLevelLoader
 - Chat and voice chat
 
+## Manual Installation
+1. Make sure you have **BepInEx 5** installed for ULTRAKILL.
+2. Download `FireNet.dll` from the latest release.
+3. Drop `FireNet.dll` into your `BepInEx/plugins` folder.
+4. Launch ULTRAKILL.
 
 ## AngryLevelLoader
 1. Install **AngryLevelLoader** alongside **FireNet Lite**.
