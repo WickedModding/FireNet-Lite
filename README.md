@@ -12,8 +12,3 @@
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/refs/heads/main/FireNet%20Poster.png" width="750" />
 </p>
 
-# Angry Level Loader
-
-- Installation
-
-1. Download the latest release of **Angry Level Loader**.
