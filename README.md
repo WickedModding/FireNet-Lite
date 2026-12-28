@@ -14,3 +14,6 @@
 
 <h1 align="center">Angry Level Loader</h1>
 
+# Installation
+
+1. Download the latest release of **Angry Level Loader**.
