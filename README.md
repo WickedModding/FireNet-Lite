@@ -22,7 +22,7 @@
 - Chat and voice chat
 
 ## Manual Installation
-1. Download `FireNet.dll` from the latest release (or install via [Thunderstore](https://thunderstore.io/c/ultrakill/p/xzxADIxzx/Jaket/).
+1. Download `FireNet.dll` from the latest release (or install via [Thunderstore](https://thunderstore.io/c/ultrakill/p/xzxADIxzx/Jaket/)).
 2. Drop `FireNet.dll` into your `BepInEx/plugins` folder.
 3. Launch ULTRAKILL.
 
