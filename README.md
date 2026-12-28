@@ -12,8 +12,5 @@
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/refs/heads/main/FireNet%20Poster.png" width="750" />
 </p>
 
-<p align="center">
-  <b>Angry Level Loader</b><br>
-</p>
-
+<h1 align="center">Angry Level Loader</h1>
 
