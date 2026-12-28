@@ -18,8 +18,12 @@
 - Dying, spectating, and respawning
 - Enemies, bosses, and radiance
 - Doors, checkpoints, skulls, hook points, and breakables
-- Secret levels, Cybergrind, Sandbox, and Angry Level Loader
+- Secret levels, Cybergrind, Sandbox, and AngryLevelLoader
 - Chat and voice chat
 
----
+
+## AngryLevelLoader (Custom Levels)
+1. Install **AngryLevelLoader** alongside **FireNet Lite**.
+2. Create or join a lobby as usual.
+3. Pick any custom level in AngryLevelLoader.
 
