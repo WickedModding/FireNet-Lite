@@ -9,8 +9,9 @@
 </p>
 
 <p align="center">
-  <sub><b>Note:</b> This mod has bugs, and sync is not 100% yet.</sub>
+  <img src="https://demolab.com." alt="Note: This mod has bugs, and sync is not 100% yet." />
 </p>
+
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/WickedModding/FireNet-Lite/refs/heads/main/FireNet%20Poster.png" width="750" />
