@@ -358,7 +358,7 @@ namespace UltrakillFullMP.Sync.Enemies
             if (Combat.PvpSyncManager.IsPvpTarget(__instance)) return;
             if (SessionManager.GetSafeSceneName() == "Endless") return;
             if (StablePathId.IsInCheckpointTemplate(__instance.transform)) return;
-            MpRuntime.Instance.Enemies.RegisterOrGetEnemy(__instance);
+            MpRuntime.Instance.Enemies.RefreshEnemyReferences(__instance);
         }
     }
 
@@ -371,7 +371,21 @@ namespace UltrakillFullMP.Sync.Enemies
             if (Combat.PvpSyncManager.IsPvpTarget(__instance)) return;
             if (SessionManager.GetSafeSceneName() == "Endless") return;
             if (StablePathId.IsInCheckpointTemplate(__instance.transform)) return;
-            MpRuntime.Instance.Enemies.RegisterOrGetEnemy(__instance);
+            MpRuntime.Instance.Enemies.RefreshEnemyReferences(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(BossHealthBar), "Awake")]
+    internal static class Patch_BossHealthBar_Awake
+    {
+        private static void Postfix(BossHealthBar __instance)
+        {
+            if (!SessionManager.IsConnectedFast || MpRuntime.Instance == null || __instance == null) return;
+            if (__instance.TryGetComponent<EnemyIdentifier>(out EnemyIdentifier eid) && eid != null &&
+                !Combat.PvpSyncManager.IsPvpTarget(eid) && !StablePathId.IsInCheckpointTemplate(eid.transform))
+            {
+                MpRuntime.Instance.Enemies.RefreshEnemyReferences(eid);
+            }
         }
     }
 

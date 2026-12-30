@@ -436,6 +436,8 @@ namespace UltrakillFullMP.Core
         private readonly Dictionary<Type, float> _lastTypeScanAt = new Dictionary<Type, float>();
         private readonly Dictionary<KeyValuePair<Type, ulong>, float> _missingIds = new Dictionary<KeyValuePair<Type, ulong>, float>();
         private readonly List<ulong> _pruneKeys = new List<ulong>(64);
+        private float _rebuiltAt;
+        private float _lastCustomRescanAt = -100f;
 
         public int RoomGeneration { get; set; }
 
@@ -487,6 +489,8 @@ namespace UltrakillFullMP.Core
                 ? sceneName
                 : UnityEngine.SceneManagement.SceneManager.GetActiveScene().name;
             if (Net.SessionManager.IsNonLevelSceneName(scene)) return;
+            _rebuiltAt = Time.realtimeSinceStartup;
+            _lastCustomRescanAt = -100f;
             IndexAll(Doors);
             IndexAll(Activators);
             IndexAll(CheckPoints);
@@ -668,15 +672,30 @@ namespace UltrakillFullMP.Core
             return id;
         }
 
+        private void IndexMissing<T>(Dictionary<ulong, T> map) where T : Component
+        {
+            _indexedTypes.Add(typeof(T));
+            T[] found = UnityEngine.Object.FindObjectsOfType<T>(true);
+            for (int i = 0; i < found.Length; i++)
+            {
+                T c = found[i];
+                if (c == null || _reverse.ContainsKey(c)) continue;
+                if (StablePathId.IsInCheckpointTemplate(c.transform)) continue;
+                ulong id = RegisterComponent(map, c);
+                if (id != 0UL)
+                    _reverse[c] = id;
+            }
+        }
+
         public T Resolve<T>(Dictionary<ulong, T> map, ulong id) where T : Component
         {
             if (id == 0UL) return null;
-            if (map.TryGetValue(id, out T c) && c != null)
+            if (map.TryGetValue(id, out T c) && c != null && !StablePathId.IsInCheckpointTemplate(c.transform))
                 return c;
 
             // If CheckPoint.Start() / InheritRoom() just instantiated newRooms on this frame, index ONLY those rooms (<0.5ms)
             MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
-            if (map.TryGetValue(id, out c) && c != null)
+            if (map.TryGetValue(id, out c) && c != null && !StablePathId.IsInCheckpointTemplate(c.transform))
                 return c;
 
             if (!_indexedTypes.Contains(typeof(T)))
@@ -687,8 +706,26 @@ namespace UltrakillFullMP.Core
                     return c;
             }
 
-            // Already indexed for this scene (and incrementally updated on checkpoint room clones/respawns):
-            // NEVER clear and re-run a 50-100ms full-scene FindObjectsOfType scan mid-game on unresolved/runtime IDs!
+            // In AngryLevelLoader custom levels (or when late CheckPoint/scripts instantiate new rooms/arenas/doors
+            // after Frame 1), allow a throttled incremental rescan (at most once per 3.0s per type) so dynamically
+            // spawned arenas, waves, checkpoints, doors, and activators never fail to resolve!
+            if (SceneHelper.IsPlayingCustom || Sync.World.AngryLevelBridge.IsInCustomLevel())
+            {
+                float now = Time.realtimeSinceStartup;
+                Type t = typeof(T);
+                if (now - _rebuiltAt >= 1.5f && now - _lastCustomRescanAt >= 4.0f &&
+                    (!_lastTypeScanAt.TryGetValue(t, out float lastAt) || now - lastAt >= 5.0f))
+                {
+                    _lastCustomRescanAt = now;
+                    _lastTypeScanAt[t] = now;
+                    StablePathId.RefreshCheckpointTemplates(true);
+                    PruneMap(map);
+                    IndexMissing(map);
+                    if (map.TryGetValue(id, out c) && c != null && !StablePathId.IsInCheckpointTemplate(c.transform))
+                        return c;
+                }
+            }
+
             return null;
         }
     }

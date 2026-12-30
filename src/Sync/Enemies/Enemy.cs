@@ -43,6 +43,7 @@ namespace UltrakillFullMP.Sync.Enemies
         public float LastDamageLocalTime;
         public float LastHostHitConfirmTime;
         public float LastWakeSentTime;
+        public int UnseenWakeAttempts;
         public float LastAgentWarpTime;
         public float LastTargetEvalTime;
         public int SpawnWave;
@@ -109,6 +110,9 @@ namespace UltrakillFullMP.Sync.Enemies
         private readonly Dictionary<uint, bool> _pendingDeadNetIds = new Dictionary<uint, bool>();
         private readonly HashSet<EnemyType> _deadUniqueBossTypes = new HashSet<EnemyType>();
         private readonly HashSet<uint> _missingResolveQueue = new HashSet<uint>();
+        private readonly Dictionary<uint, float> _missingFirstSeenAt = new Dictionary<uint, float>();
+        private readonly Dictionary<uint, float> _missingLastReqAt = new Dictionary<uint, float>();
+        private readonly List<uint> _missingResolvedTmp = new List<uint>(32);
         private readonly Dictionary<EnemyType, GameObject> _scenePrefabFallbacks = new Dictionary<EnemyType, GameObject>();
 
         private readonly SessionManager _session;
@@ -120,6 +124,8 @@ namespace UltrakillFullMP.Sync.Enemies
         private float _nextClientWakeCheckTime;
         private float _lastMissingFullScanTime = -100f;
         private int _lastMissingScanSignature;
+        private float _sceneEnteredAt;
+        private float _lastHostWakeRescanAt = -100f;
         private readonly List<Vector3> _playerPosBuf = new List<Vector3>(8);
         private float _lastTeammateHitBloodTime = -10f;
         private float _lastTeammateKillBloodTime = -10f;
@@ -239,6 +245,7 @@ namespace UltrakillFullMP.Sync.Enemies
             _session.RegisterHandler(PacketType.EnemyDeath, OnEnemyDeathReceived);
             _session.RegisterHandler(PacketType.EnemyIdolLink, OnEnemyIdolLinkReceived);
             _session.RegisterHandler(PacketType.EnemyWake, OnEnemyWakeReceived);
+            _session.RegisterHandler(PacketType.EnemyReconcile, OnEnemyReconcileReceived);
             _session.RegisterHandler(PacketType.WhiplashPullEnemy, OnWhiplashPullEnemyReceived);
         }
 
@@ -250,6 +257,8 @@ namespace UltrakillFullMP.Sync.Enemies
             _pendingDeadNetIds.Clear();
             _deadUniqueBossTypes.Clear();
             _missingResolveQueue.Clear();
+            _missingFirstSeenAt.Clear();
+            _missingLastReqAt.Clear();
             _scenePrefabFallbacks.Clear();
             _nextDynamicId = 0x80000001u;
             _snapshotTick = 0;
@@ -269,10 +278,12 @@ namespace UltrakillFullMP.Sync.Enemies
             {
                 ScanSceneEnemies();
             }
-            _nextMissingResolveTime = Time.realtimeSinceStartup + 0.5f;
+            _sceneEnteredAt = Time.realtimeSinceStartup;
+            _nextMissingResolveTime = _sceneEnteredAt + 0.5f;
             _nextWakeScanTime = 0f;
             _nextClientWakeCheckTime = 0f;
             _lastMissingFullScanTime = -100f;
+            _lastHostWakeRescanAt = -100f;
             _lastMissingScanSignature = 0;
             _lastTeammateHitBloodTime = -10f;
             _lastTeammateKillBloodTime = -10f;
@@ -284,6 +295,8 @@ namespace UltrakillFullMP.Sync.Enemies
             _pendingDeadNetIds.Clear();
             _deadUniqueBossTypes.Clear();
             _missingResolveQueue.Clear();
+            _missingFirstSeenAt.Clear();
+            _missingLastReqAt.Clear();
             _pendingRemoteDeaths.Clear();
             if (respawnedRooms != null && respawnedRooms.Count > 0)
             {
@@ -336,6 +349,8 @@ namespace UltrakillFullMP.Sync.Enemies
         {
             if (netId == 0u || _deadNetIds.Contains(netId)) return;
             _missingResolveQueue.Add(netId);
+            if (!_missingFirstSeenAt.ContainsKey(netId))
+                _missingFirstSeenAt[netId] = Time.realtimeSinceStartup;
         }
 
         public void ResetCountersForScenario()
@@ -539,11 +554,14 @@ namespace UltrakillFullMP.Sync.Enemies
             {
                 if (explicitId != 0u && existing.NetId != explicitId)
                 {
-                    ByNetId.Remove(existing.NetId);
+                    if (ByNetId.TryGetValue(existing.NetId, out EnemyNetState curPrev) && curPrev == existing)
+                        ByNetId.Remove(existing.NetId);
                     existing.NetId = explicitId;
                     existing.IsDynamic = isDynamic || explicitId >= 0x80000000u;
                     ByNetId[explicitId] = existing;
                 }
+                ResolveBaseEnemy(eid, existing);
+                if (!existing.IsBoss && eid.isBoss) existing.IsBoss = true;
                 return existing;
             }
 
@@ -574,11 +592,12 @@ namespace UltrakillFullMP.Sync.Enemies
                 }
             }
 
+            Enemy resolvedBase = ResolveBaseEnemy(eid);
             EnemyNetState st = new EnemyNetState
             {
                 NetId = id,
                 Eid = eid,
-                BaseEnemy = eid.GetComponent<Enemy>(),
+                BaseEnemy = resolvedBase,
                 Enrageable = eid.GetComponent<IEnrage>(),
                 Agent = eid.GetComponent<NavMeshAgent>(),
                 Rb = eid.GetComponent<Rigidbody>(),
@@ -598,10 +617,17 @@ namespace UltrakillFullMP.Sync.Enemies
             {
                 _scenePrefabFallbacks[eid.enemyType] = eid.gameObject;
             }
-            if (_session.IsClient && _pendingDeadNetIds.TryGetValue(id, out bool exp))
+            if (_session.IsClient)
             {
-                _pendingDeadNetIds.Remove(id);
-                ApplyRemoteDeath(st, exp, Vector3.zero);
+                if (_pendingDeadNetIds.TryGetValue(id, out bool exp))
+                {
+                    _pendingDeadNetIds.Remove(id);
+                    ApplyRemoteDeath(st, exp, Vector3.zero);
+                }
+                else if (!st.IsDynamic && _deadNetIds.Contains(id) && !eid.dead && eid.gameObject.activeInHierarchy)
+                {
+                    ApplyRemoteDeath(st, false, Vector3.zero);
+                }
             }
             return st;
         }
@@ -634,6 +660,7 @@ namespace UltrakillFullMP.Sync.Enemies
             int spawnWave = 0)
         {
             if (!_session.IsHost || eid == null || netId == 0u) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             bool spd = radiant || eid.speedBuff;
             bool hpb = radiant || eid.healthBuff;
             bool dmg = radiant || eid.damageBuff;
@@ -748,7 +775,7 @@ namespace UltrakillFullMP.Sync.Enemies
                 }
                 if (_missingResolveQueue.Count > 0 && now >= _nextMissingResolveTime)
                 {
-                    _nextMissingResolveTime = now + 2.0f;
+                    _nextMissingResolveTime = now + 0.9f;
                     TryResolveMissingEnemies(now);
                 }
                 if (now >= _nextClientWakeCheckTime)
@@ -761,30 +788,73 @@ namespace UltrakillFullMP.Sync.Enemies
 
         private void TryResolveMissingEnemies(float now)
         {
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
             int sig = _missingResolveQueue.Count;
             unchecked
             {
                 foreach (uint id in _missingResolveQueue) sig = (sig * 397) ^ (int)id;
             }
             bool hasNewIds = sig != _lastMissingScanSignature;
-            if ((hasNewIds && now - _lastMissingFullScanTime >= 3.5f) || now - _lastMissingFullScanTime >= 12.0f)
+            if ((hasNewIds && now - _lastMissingFullScanTime >= 2.5f) || now - _lastMissingFullScanTime >= 10.0f)
             {
                 _lastMissingFullScanTime = now;
                 _lastMissingScanSignature = sig;
                 ScanSceneEnemies();
             }
+
+            _missingResolvedTmp.Clear();
+            int requested = 0;
             foreach (uint id in _missingResolveQueue)
             {
-                if (_deadNetIds.Contains(id)) continue;
-                if (ByNetId.TryGetValue(id, out EnemyNetState st) && st.Eid != null && !st.Eid.dead)
+                if (_deadNetIds.Contains(id))
                 {
-                    if (!st.Eid.gameObject.activeInHierarchy && !StablePathId.IsInCheckpointTemplate(st.Eid.transform))
+                    _missingResolvedTmp.Add(id);
+                    continue;
+                }
+                if (ByNetId.TryGetValue(id, out EnemyNetState st) && st?.Eid != null && !st.Eid.dead &&
+                    !StablePathId.IsInCheckpointTemplate(st.Eid.transform))
+                {
+                    if (!st.Eid.gameObject.activeInHierarchy)
                     {
                         WakeEnemy(st.Eid);
                     }
+                    _missingResolvedTmp.Add(id);
+                    continue;
+                }
+
+                if (!_missingFirstSeenAt.TryGetValue(id, out float firstAt))
+                {
+                    _missingFirstSeenAt[id] = now;
+                    firstAt = now;
+                }
+                if (now - firstAt > 25.0f)
+                {
+                    _missingResolvedTmp.Add(id);
+                    continue;
+                }
+                // Still unresolved after scanning: ask Host for enemy type+pos so we can rebind a mismatched local
+                // enemy or spawn a host-only custom-level enemy cleanly.
+                if (now - firstAt >= 0.7f && requested < 6 &&
+                    (!_missingLastReqAt.TryGetValue(id, out float lastReq) || now - lastReq >= 2.2f))
+                {
+                    _missingLastReqAt[id] = now;
+                    requested++;
+                    uint reqId = id;
+                    _session.SendToHost(PacketType.EnemyReconcile, DeliveryChannel.ReliableOrdered, w =>
+                    {
+                        w.WriteByte(1);
+                        w.WriteUInt(reqId);
+                    });
                 }
             }
-            _missingResolveQueue.Clear();
+
+            for (int i = 0; i < _missingResolvedTmp.Count; i++)
+            {
+                uint rid = _missingResolvedTmp[i];
+                _missingResolveQueue.Remove(rid);
+                _missingFirstSeenAt.Remove(rid);
+                _missingLastReqAt.Remove(rid);
+            }
         }
 
         public void LateUpdate()
@@ -795,7 +865,8 @@ namespace UltrakillFullMP.Sync.Enemies
 
         private void CheckClientLocalWakes(float now)
         {
-            if (EnemyTracker.Instance == null) return;
+            if (EnemyTracker.Instance == null || SessionManager.IsActiveSceneLoadingOrNonLevel()) return;
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
             List<EnemyIdentifier> active = EnemyTracker.Instance.GetCurrentEnemies();
             if (active == null) return;
             for (int i = 0; i < active.Count; i++)
@@ -803,18 +874,40 @@ namespace UltrakillFullMP.Sync.Enemies
                 EnemyIdentifier eid = active[i];
                 if (eid == null || eid.dead || !eid.gameObject.activeInHierarchy || Combat.PvpSyncManager.IsPvpTarget(eid)) continue;
                 if (StablePathId.IsInCheckpointTemplate(eid.transform)) continue;
-                EnemyNetState st = RegisterOrGetEnemy(eid, 0u, false);
-                if (st == null || st.IsDynamic) continue;
-                if (_deadNetIds.Contains(st.NetId))
+                try
                 {
-                    ApplyRemoteDeath(st, false, Vector3.zero);
-                    continue;
+                    EnemyNetState st = RegisterOrGetEnemy(eid, 0u, false);
+                    if (st == null || st.IsDynamic) continue;
+                    if (_deadNetIds.Contains(st.NetId))
+                    {
+                        ApplyRemoteDeath(st, false, Vector3.zero);
+                        continue;
+                    }
+                    if (now - st.LastSeenSnapshotTime <= 1.4f)
+                    {
+                        st.UnseenWakeAttempts = 0;
+                        continue;
+                    }
+                    if (now - st.LastSeenSnapshotTime > 1.5f && now - st.LastWakeSentTime > 1.8f)
+                    {
+                        st.LastWakeSentTime = now;
+                        st.UnseenWakeAttempts++;
+                        uint id = st.NetId;
+                        int et = (int)eid.enemyType;
+                        Vector3 pos = eid.transform.position;
+                        byte attempt = (byte)Mathf.Min(255, st.UnseenWakeAttempts);
+                        _session.SendToHost(PacketType.EnemyWake, DeliveryChannel.ReliableOrdered, w =>
+                        {
+                            w.WriteUInt(id);
+                            w.WriteInt(et);
+                            w.WriteVector3(pos);
+                            w.WriteByte(attempt);
+                        });
+                    }
                 }
-                if (now - st.LastSeenSnapshotTime > 1.2f && now - st.LastWakeSentTime > 2.0f)
+                catch (Exception ex)
                 {
-                    st.LastWakeSentTime = now;
-                    uint id = st.NetId;
-                    _session.SendToHost(PacketType.EnemyWake, DeliveryChannel.ReliableOrdered, w => w.WriteUInt(id));
+                    Plugin.Log?.LogWarning($"[EnemySync] CheckClientLocalWakes safely caught error on '{eid.name}': {ex.Message}");
                 }
             }
         }
@@ -926,6 +1019,7 @@ namespace UltrakillFullMP.Sync.Enemies
         private void BroadcastEnemySnapshots(float now)
         {
             if (_session.Transport.ConnectedPeerCount == 0) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
 
             _batchList.Clear();
             _seenThisTick.Clear();
@@ -1079,11 +1173,13 @@ namespace UltrakillFullMP.Sync.Enemies
                         if (e.puppet) flags |= FlagPuppet;
                         if (st.Enrageable != null && st.Enrageable.isEnraged) flags |= FlagEnraged;
                         if (e.burners != null && e.burners.Count > 0) flags |= FlagBurning;
-                        if (st.BaseEnemy != null)
+                        Enemy liveBase = ResolveBaseEnemy(e, st);
+                        if (liveBase != null)
                         {
-                            if (st.BaseEnemy.parryable || st.BaseEnemy.partiallyParryable) flags |= FlagParryable;
-                            if (st.BaseEnemy.dontDie) flags |= FlagDontDie;
+                            if (liveBase.parryable || liveBase.partiallyParryable) flags |= FlagParryable;
+                            if (liveBase.dontDie) flags |= FlagDontDie;
                         }
+                        if (!st.IsBoss && e.isBoss) st.IsBoss = true;
                         if (e.speedBuff) flags |= FlagSpeedBuff;
                         if (e.healthBuff) flags |= FlagHealthBuff;
                         if (e.damageBuff) flags |= FlagDamageBuff;

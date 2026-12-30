@@ -5,6 +5,18 @@ using UnityEngine;
 
 namespace UltrakillFullMP.Sync.Enemies
 {
+[HarmonyPatch(typeof(MinosArm), "Start")]
+internal static class Patch_MinosArm_Start
+{
+	private static void Postfix(MinosArm __instance)
+	{
+		if (__instance != null && __instance.TryGetComponent<EnemyIdentifier>(out EnemyIdentifier eid) && eid != null)
+		{
+			eid.dontCountAsKills = true;
+		}
+	}
+}
+
 [HarmonyPatch(typeof(MinosArm), "EndEncounter")]
 internal static class Patch_MinosArm_EndEncounter
 {

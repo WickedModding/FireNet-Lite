@@ -403,11 +403,24 @@ namespace UltrakillFullMP.Sync.Players
                 nm.antiHp = 0f;
                 nm.dead = false;
                 nm.activated = true;
+                bool paused = MonoSingleton<OptionsManager>.Instance != null && MonoSingleton<OptionsManager>.Instance.paused;
                 if (nm.cc != null)
                 {
                     nm.cc.enabled = true;
+                    if (!paused)
+                    {
+                        nm.cc.activated = true;
+                    }
                     nm.cc.transform.localPosition = nm.cc.defaultPos;
                     nm.cc.transform.localRotation = Quaternion.identity;
+                }
+                if (!paused)
+                {
+                    GunControl gc = MonoSingleton<GunControl>.Instance;
+                    if (gc != null && !gc.stayUnarmed)
+                        gc.activated = true;
+                    if (MonoSingleton<FistControl>.Instance != null)
+                        MonoSingleton<FistControl>.Instance.activated = true;
                 }
                 if (targetPos.HasValue)
                 {
@@ -549,11 +562,32 @@ namespace UltrakillFullMP.Sync.Players
 
         private static void Postfix(NewMovement __instance)
         {
-            // NewMovement.Respawn never clears rb.isKinematic (which spectator mode enables),
-            // so always restore dynamic physics on respawn so the player can never freeze at a checkpoint.
+            // NewMovement.Respawn never clears rb.isKinematic (which spectator mode enables)
+            // and never restores CameraController.activated if the player paused/unpaused while dead.
             if (__instance != null && __instance.rb != null)
             {
                 __instance.rb.isKinematic = false;
+            }
+            if (__instance != null && MpRuntime.Instance != null && MpRuntime.Instance.Session.IsConnected)
+            {
+                bool paused = MonoSingleton<OptionsManager>.Instance != null && MonoSingleton<OptionsManager>.Instance.paused;
+                if (!paused)
+                {
+                    if (__instance.cc != null)
+                    {
+                        __instance.cc.enabled = true;
+                        __instance.cc.activated = true;
+                    }
+                    GunControl gc = MonoSingleton<GunControl>.Instance;
+                    if (gc != null && !gc.stayUnarmed)
+                    {
+                        gc.activated = true;
+                    }
+                    if (MonoSingleton<FistControl>.Instance != null)
+                    {
+                        MonoSingleton<FistControl>.Instance.activated = true;
+                    }
+                }
             }
         }
     }

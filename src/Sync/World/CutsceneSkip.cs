@@ -354,6 +354,25 @@ namespace UltrakillFullMP.Sync.World
         }
     }
 
+    [HarmonyPatch(typeof(CutsceneSkip), "Update")]
+    internal static class Patch_CutsceneSkip_Update
+    {
+        private static bool Prefix(CutsceneSkip __instance)
+        {
+            if (MpRuntime.Instance == null || !MpRuntime.Instance.Session.IsConnected || __instance == null)
+                return true;
+
+            // Keep waitingForInput active even while dead/spectating so spectating players can vote to skip cutscenes with teammates.
+            if (CutsceneSkipSync.WaitingForInputRef(__instance) &&
+                MonoSingleton<StatsManager>.Instance != null &&
+                MonoSingleton<StatsManager>.Instance.timer)
+            {
+                CutsceneSkipSync.TimeLeftRef(__instance) = Mathf.MoveTowards(CutsceneSkipSync.TimeLeftRef(__instance), 0f, Time.deltaTime);
+            }
+            return false;
+        }
+    }
+
     [HarmonyPatch(typeof(CutsceneSkip), "LateUpdate")]
     internal static class Patch_CutsceneSkip_LateUpdate
     {

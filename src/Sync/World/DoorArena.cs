@@ -18,16 +18,26 @@ namespace UltrakillFullMP.Sync.World
 
     public sealed class DoorAndArenaSync
     {
+        private struct RoomBoundsCache
+        {
+            public bool Valid;
+            public bool IsRoomCandidate;
+            public bool IsGiant;
+            public Bounds WorldBounds;
+        }
+
         private readonly SessionManager _session;
         private readonly SceneRegistry _registry;
         private readonly HashSet<ulong> _openedDoors = new HashSet<ulong>();
         private readonly HashSet<ulong> _lockedDoors = new HashSet<ulong>();
         private readonly HashSet<ulong> _activatedArenas = new HashSet<ulong>();
         private readonly HashSet<ulong> _activatedObjectActivators = new HashSet<ulong>();
-        private readonly HashSet<GameObject> _deferredDeactivateRooms = new HashSet<GameObject>();
+        private readonly Dictionary<GameObject, int> _deferredDeactivateRooms = new Dictionary<GameObject, int>(16);
+        private readonly Dictionary<int, RoomBoundsCache> _roomBoundsCache = new Dictionary<int, RoomBoundsCache>(64);
         private readonly List<GameObject> _tmpDeferredCheck = new List<GameObject>(16);
-        private readonly Collider[] _roomProbeCols = new Collider[48];
-        private readonly List<Transform> _occupiedTransforms = new List<Transform>(64);
+        private readonly List<Vector3> _playerPosBuf = new List<Vector3>(8);
+        private readonly List<Collider> _colScratch = new List<Collider>(64);
+        private readonly Collider[] _roomProbeCols = new Collider[32];
         private float _nextDeferredCullAt;
         private float _pendingLockoutTpTime = -1f;
         private Vector3 _pendingLockoutPos;
@@ -35,6 +45,10 @@ namespace UltrakillFullMP.Sync.World
         public int DoorEventsReceived { get; private set; }
         public int ArenaEventsReceived { get; private set; }
         public int ActivatorEventsReceived { get; private set; }
+        public int DeferredRoomsProtectedCount { get; private set; }
+        public int DeferredRoomsUnloadedCount { get; private set; }
+        public int CurrentDeferredRoomCount => _deferredDeactivateRooms.Count;
+        internal static bool IsApplyingRemoteWaveAdvance;
 
         public DoorAndArenaSync(SessionManager session, SceneRegistry registry)
         {
@@ -53,6 +67,8 @@ namespace UltrakillFullMP.Sync.World
             DoorEventsReceived = 0;
             ArenaEventsReceived = 0;
             ActivatorEventsReceived = 0;
+            DeferredRoomsProtectedCount = 0;
+            DeferredRoomsUnloadedCount = 0;
         }
 
         public void OnCheckpointRoomsReset()
@@ -62,7 +78,7 @@ namespace UltrakillFullMP.Sync.World
             _activatedArenas.Clear();
             _activatedObjectActivators.Clear();
             _deferredDeactivateRooms.Clear();
-            _occupiedTransforms.Clear();
+            _roomBoundsCache.Clear();
             _pendingLockoutTpTime = -1f;
         }
 
@@ -76,7 +92,7 @@ namespace UltrakillFullMP.Sync.World
             }
             if (_deferredDeactivateRooms.Count > 0 && now >= _nextDeferredCullAt)
             {
-                _nextDeferredCullAt = now + 0.50f;
+                _nextDeferredCullAt = now + 0.35f;
                 ProcessDeferredRoomDeactivations();
             }
         }
@@ -94,6 +110,7 @@ namespace UltrakillFullMP.Sync.World
         public void BroadcastDoorOp(Door door, DoorOp op, bool flag = false)
         {
             if (!_session.IsConnected || SyncScope.IsApplyingRemote || door == null) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             ulong id = _registry.GetId(door);
             if (id == 0UL) return;
 
@@ -113,6 +130,7 @@ namespace UltrakillFullMP.Sync.World
         public void BroadcastArenaActivate(ActivateArena arena)
         {
             if (!_session.IsConnected || SyncScope.IsApplyingRemote || arena == null) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             ulong id = _registry.GetId(arena);
             if (id == 0UL)
             {
@@ -134,6 +152,7 @@ namespace UltrakillFullMP.Sync.World
         public void BroadcastWaveAdvance(ActivateNextWave anw, int deadEnemies)
         {
             if (!_session.IsHost || SyncScope.IsApplyingRemote || anw == null) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             ulong id = _registry.GetId(anw);
             if (id == 0UL) return;
             _session.SendToAllClients(PacketType.WaveAdvance, DeliveryChannel.ReliableOrdered, w =>
@@ -165,6 +184,7 @@ namespace UltrakillFullMP.Sync.World
         public void BroadcastObjectActivator(ObjectActivator oa, byte op)
         {
             if (!_session.IsConnected || SyncScope.IsApplyingRemote || oa == null) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             if (StablePathId.IsInCheckpointTemplate(oa.transform)) return;
             if (!_registry.TryGetRegisteredId(oa, out ulong id))
             {
@@ -222,6 +242,8 @@ namespace UltrakillFullMP.Sync.World
 
         private static bool IsNonLevelScene()
         {
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene)
+                return true;
             return SessionManager.IsActiveSceneLoadingOrNonLevel();
         }
 
@@ -332,6 +354,7 @@ namespace UltrakillFullMP.Sync.World
         private void OnWaveAdvanceReceived(byte fromPeer, NetReader r)
         {
             if (_session.IsHost) return;
+            if (IsNonLevelScene()) return;
             ulong id = r.ReadULong();
             int deadCount = r.ReadInt();
             ActivateNextWave anw = _registry.Resolve(_registry.Waves, id);
@@ -341,11 +364,20 @@ namespace UltrakillFullMP.Sync.World
             {
                 if (!StablePathId.IsInCheckpointTemplate(anw.transform))
                     WakeTransformChain(anw.transform);
-                if (deadCount > anw.deadEnemies)
-                    anw.deadEnemies = deadCount;
-                while (anw.deadEnemies < deadCount && !anw.activated)
+                IsApplyingRemoteWaveAdvance = true;
+                try
                 {
-                    anw.AddDeadEnemy();
+                    int steps = 0;
+                    while (anw.deadEnemies < deadCount && !anw.activated && steps++ < 64)
+                    {
+                        anw.AddDeadEnemy();
+                    }
+                    if (deadCount > anw.deadEnemies)
+                        anw.deadEnemies = deadCount;
+                }
+                finally
+                {
+                    IsApplyingRemoteWaveAdvance = false;
                 }
             }
         }
@@ -399,9 +431,6 @@ namespace UltrakillFullMP.Sync.World
                         {
                             WakeTransformChain(oa.transform);
                         }
-                        // 8-4 / Fraud safety: if this remote activator is about to deactivate the room/floor
-                        // under the local player, safely relocate them to the teammate who triggered it first!
-                        ProtectLocalPlayerFromDeactivatedRoom(oa, fromPeer);
                         oa.Activate(true);
                     }
                     else if (op == 1)
@@ -420,44 +449,19 @@ namespace UltrakillFullMP.Sync.World
         }
     }
 
-        private void CollectOccupiedTransformsAt(Vector3 pos, LayerMask envMask)
+        private void GatherAlivePlayerPositions(string myScene)
         {
-            int hits = Physics.OverlapSphereNonAlloc(pos, 7.0f, _roomProbeCols, ~0, QueryTriggerInteraction.Collide);
-            for (int i = 0; i < hits; i++)
+            _playerPosBuf.Clear();
+            NewMovement nm = MonoSingleton<NewMovement>.Instance;
+            if (nm != null && !nm.dead && nm.gameObject.activeInHierarchy)
             {
-                Collider col = _roomProbeCols[i];
-                _roomProbeCols[i] = null;
-                if (col == null) continue;
-                int layer = col.gameObject.layer;
-                // Ignore player / enemy / projectile / gib layers; keep environment, triggers, floors, walls, doors
-                if (layer == 2 || layer == 10 || layer == 11 || layer == 12 || layer == 14 || layer == 15) continue;
-                _occupiedTransforms.Add(col.transform);
+                _playerPosBuf.Add(nm.transform.position);
             }
-            if (Physics.Raycast(pos + Vector3.up * 0.5f, Vector3.down, out RaycastHit downHit, 60f, envMask, QueryTriggerInteraction.Ignore) &&
-                downHit.collider != null)
+            else
             {
-                _occupiedTransforms.Add(downHit.collider.transform);
-            }
-        }
-
-        private bool IsAnyOccupiedTransformInRoom(Transform roomTransform)
-        {
-            for (int i = 0; i < _occupiedTransforms.Count; i++)
-            {
-                Transform ht = _occupiedTransforms[i];
-                if (ht != null && ht.IsChildOf(roomTransform))
-                    return true;
-            }
-            return false;
-        }
-
-        private void GatherPlayerOccupiedTransforms(bool includeLocalPlayer, string myScene)
-        {
-            _occupiedTransforms.Clear();
-            LayerMask envMask = LayerMaskDefaults.Get(LMD.Environment);
-            if (includeLocalPlayer && MonoSingleton<NewMovement>.Instance != null && !MonoSingleton<NewMovement>.Instance.dead)
-            {
-                CollectOccupiedTransformsAt(MonoSingleton<NewMovement>.Instance.transform.position, envMask);
+                PlatformerMovement pm = MonoSingleton<PlatformerMovement>.Instance;
+                if (pm != null && !pm.dead && pm.gameObject.activeInHierarchy)
+                    _playerPosBuf.Add(pm.transform.position);
             }
             if (MpRuntime.Instance?.Players != null)
             {
@@ -466,7 +470,7 @@ namespace UltrakillFullMP.Sync.World
                     var av = kv.Value;
                     if (av == null || av.IsDead || !av.gameObject.activeInHierarchy) continue;
                     if (!string.IsNullOrEmpty(av.SceneName) && av.SceneName != myScene) continue;
-                    CollectOccupiedTransformsAt(av.transform.position, envMask);
+                    _playerPosBuf.Add(av.transform.position);
                 }
             }
         }
@@ -486,51 +490,169 @@ namespace UltrakillFullMP.Sync.World
             return false;
         }
 
-        private void ProtectLocalPlayerFromDeactivatedRoom(ObjectActivator oa, byte fromPeer)
+        private RoomBoundsCache GetOrBuildRoomBounds(GameObject room, bool forceRoom)
         {
-            GameObject[] toDeact = oa?.events?.toDisActivateObjects;
-            if (toDeact == null || toDeact.Length == 0) return;
-            NewMovement nm = MonoSingleton<NewMovement>.Instance;
-            if (nm == null || nm.dead) return;
-            Vector3 playerPos = nm.transform.position;
+            int id = room.GetInstanceID();
+            if (_roomBoundsCache.TryGetValue(id, out RoomBoundsCache cached))
+                return cached;
 
-            _occupiedTransforms.Clear();
-            CollectOccupiedTransformsAt(playerPos, LayerMaskDefaults.Get(LMD.Environment));
+            bool hasGoreZone = room.GetComponent<GoreZone>() != null;
+            bool disqualified = !forceRoom && !hasGoreZone && (
+                room.transform.childCount < 3 ||
+                room.GetComponent<Collider>() != null ||
+                room.GetComponent<Door>() != null ||
+                room.GetComponent<EnemyIdentifier>() != null ||
+                room.GetComponent<ObjectActivator>() != null ||
+                room.GetComponent<ActivateArena>() != null ||
+                room.GetComponent<HurtZone>() != null);
 
-            bool insideDeactivated = false;
-            for (int i = 0; i < toDeact.Length; i++)
+            if (disqualified)
             {
-                GameObject room = toDeact[i];
-                if (room == null || !room.activeInHierarchy) continue;
-                if (IsAnyOccupiedTransformInRoom(room.transform))
+                RoomBoundsCache neg = default;
+                _roomBoundsCache[id] = neg;
+                return neg;
+            }
+
+            _colScratch.Clear();
+            room.GetComponentsInChildren<Collider>(false, _colScratch);
+            int envMask = LayerMaskDefaults.Get(LMD.Environment);
+            Bounds b = default;
+            int envCols = 0;
+            for (int i = 0; i < _colScratch.Count; i++)
+            {
+                Collider col = _colScratch[i];
+                if (col == null || !col.enabled || col.isTrigger) continue;
+                int bit = 1 << col.gameObject.layer;
+                if ((envMask & bit) == 0) continue;
+                if (envCols == 0) b = col.bounds;
+                else b.Encapsulate(col.bounds);
+                envCols++;
+            }
+
+            // Fallback for Door.deactivatedRooms that use non-default floor layers
+            if (envCols == 0 && forceRoom)
+            {
+                for (int i = 0; i < _colScratch.Count; i++)
                 {
-                    insideDeactivated = true;
-                    break;
+                    Collider col = _colScratch[i];
+                    if (col == null || !col.enabled || col.isTrigger) continue;
+                    int layer = col.gameObject.layer;
+                    if (layer == 2 || layer == 10 || layer == 11 || layer == 12 || layer == 14 || layer == 15) continue;
+                    if (envCols == 0) b = col.bounds;
+                    else b.Encapsulate(col.bounds);
+                    envCols++;
                 }
             }
-            if (!insideDeactivated) return;
+            _colScratch.Clear();
 
-            var players = MpRuntime.Instance?.Players;
-            if (players != null && players.Avatars.TryGetValue(fromPeer, out Players.RemotePlayerAvatar av) &&
-                av != null && av.gameObject.activeInHierarchy && !av.IsDead)
+            Vector3 sz = b.size;
+            bool valid = envCols > 0 && (sz.x > 0.1f || sz.y > 0.1f || sz.z > 0.1f);
+            bool isLarge = sz.x >= 8f || sz.z >= 8f || sz.y >= 10f;
+            RoomBoundsCache res = new RoomBoundsCache
             {
-                Vector3 dest = av.transform.position + Vector3.up * 0.5f;
-                if ((dest - playerPos).sqrMagnitude > 25f)
-                {
-                    nm.transform.position = dest;
-                    nm.StopMovement();
-                    if (nm.rb != null) nm.rb.velocity = Vector3.zero;
-                }
-            }
+                Valid = valid,
+                IsRoomCandidate = forceRoom || (valid && (hasGoreZone || (envCols >= 2 && isLarge))),
+                IsGiant = valid && (sz.x > 55f || sz.z > 55f || sz.y > 45f),
+                WorldBounds = b
+            };
+            _roomBoundsCache[id] = res;
+            return res;
         }
 
-        private bool IsRoomNeededFromProbe(GameObject room, CheckPoint curCp, bool anyDead)
+        private static bool IsPointInExpandedBounds(Vector3 pos, in Bounds b, float marginXZ, float marginUp, float marginDown)
+        {
+            Vector3 min = b.min;
+            Vector3 max = b.max;
+            return pos.x >= min.x - marginXZ && pos.x <= max.x + marginXZ &&
+                   pos.z >= min.z - marginXZ && pos.z <= max.z + marginXZ &&
+                   pos.y >= min.y - marginDown && pos.y <= max.y + marginUp;
+        }
+
+        private bool IsPlayerInRoomPhysics(Vector3 pos, Transform roomTr, LayerMask envMask)
+        {
+            int hits = Physics.OverlapSphereNonAlloc(pos, 10.0f, _roomProbeCols, envMask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < hits; i++)
+            {
+                Collider col = _roomProbeCols[i];
+                _roomProbeCols[i] = null;
+                if (col != null && col.transform.IsChildOf(roomTr))
+                    return true;
+            }
+            if (Physics.Raycast(pos + Vector3.up * 0.5f, Vector3.down, out RaycastHit downHit, 75f, envMask, QueryTriggerInteraction.Ignore) &&
+                downHit.collider != null && downHit.collider.transform.IsChildOf(roomTr))
+            {
+                return true;
+            }
+            return false;
+        }
+
+        private static bool DoesBoundsIntersectSegmentBox(in Bounds b, Vector3 a, Vector3 c, float margin)
+        {
+            float minX = (a.x < c.x ? a.x : c.x) - margin;
+            float maxX = (a.x > c.x ? a.x : c.x) + margin;
+            float minY = (a.y < c.y ? a.y : c.y) - margin;
+            float maxY = (a.y > c.y ? a.y : c.y) + margin;
+            float minZ = (a.z < c.z ? a.z : c.z) - margin;
+            float maxZ = (a.z > c.z ? a.z : c.z) + margin;
+            Vector3 bMin = b.min;
+            Vector3 bMax = b.max;
+            return bMax.x >= minX && bMin.x <= maxX &&
+                   bMax.y >= minY && bMin.y <= maxY &&
+                   bMax.z >= minZ && bMin.z <= maxZ;
+        }
+
+        private bool IsRoomOccupied(GameObject room, in RoomBoundsCache info, CheckPoint curCp, bool anyDead, LayerMask envMask)
         {
             if (room == null || !room.activeInHierarchy) return false;
-            // Only force-keep a checkpoint room alive if someone is actually dead (about to respawn there)
+            // Keep active checkpoint room alive if someone is dead (about to respawn there)
             if (anyDead && curCp != null && (curCp.transform.IsChildOf(room.transform) || curCp.toActivate == room))
                 return true;
-            return IsAnyOccupiedTransformInRoom(room.transform);
+
+            int count = _playerPosBuf.Count;
+            if (count == 0) return false;
+
+            if (!info.Valid)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    if (IsPlayerInRoomPhysics(_playerPosBuf[i], room.transform, envMask))
+                        return true;
+                }
+                return false;
+            }
+
+            // 1. Direct occupancy: any player currently inside or mid-air above this room
+            for (int i = 0; i < count; i++)
+            {
+                Vector3 p = _playerPosBuf[i];
+                if (!IsPointInExpandedBounds(p, info.WorldBounds, 6.0f, 20.0f, 10.0f))
+                    continue;
+                // Compact rooms: O(1) AABB hit is exact (zero physics calls, 100% mid-air/jump safe!)
+                if (!info.IsGiant)
+                    return true;
+                // Giant rooms: keep alive if physics confirms OR if players are split across rooms
+                if (IsPlayerInRoomPhysics(p, room.transform, envMask))
+                    return true;
+            }
+
+            // 2. Corridor / middle-room protection (e.g. Level P-1 spinal staircase when fast player reaches Flesh Prison
+            //    while trailing player is still in FirstRoom): if any two players are separated (>15m) and this room's
+            //    bounds lie between them, keep the connecting room active until the trailing player passes through!
+            if (count >= 2)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    Vector3 pi = _playerPosBuf[i];
+                    for (int j = i + 1; j < count; j++)
+                    {
+                        Vector3 pj = _playerPosBuf[j];
+                        if ((pi - pj).sqrMagnitude <= 225f) continue; // <= 15m apart: already together
+                        if (DoesBoundsIntersectSegmentBox(info.WorldBounds, pi, pj, 10.0f))
+                            return true;
+                    }
+                }
+            }
+            return false;
         }
 
         public bool HandleDoorOptimizeCoop(Door door)
@@ -543,17 +665,19 @@ namespace UltrakillFullMP.Sync.World
             string myScene = SessionManager.GetSafeSceneName();
             CheckPoint curCp = MonoSingleton<StatsManager>.Instance != null ? MonoSingleton<StatsManager>.Instance.currentCheckPoint : null;
             bool anyDead = AnySameScenePlayerDead(myScene);
-            GatherPlayerOccupiedTransforms(includeLocalPlayer: false, myScene);
+            LayerMask envMask = LayerMaskDefaults.Get(LMD.Environment);
+            GatherAlivePlayerPositions(myScene);
 
-            // Handle each deactivated room individually using exact zero-alloc physics occupancy
-            // (replaces giant overlapping AABBs that kept old big-map rooms active forever!):
             for (int i = 0; i < door.deactivatedRooms.Length; i++)
             {
                 GameObject room = door.deactivatedRooms[i];
                 if (room == null) continue;
-                if (IsRoomNeededFromProbe(room, curCp, anyDead))
+                RoomBoundsCache info = GetOrBuildRoomBounds(room, forceRoom: true);
+                if (IsRoomOccupied(room, info, curCp, anyDead, envMask))
                 {
-                    _deferredDeactivateRooms.Add(room);
+                    if (!_deferredDeactivateRooms.ContainsKey(room))
+                        DeferredRoomsProtectedCount++;
+                    _deferredDeactivateRooms[room] = 0;
                 }
                 else
                 {
@@ -561,6 +685,83 @@ namespace UltrakillFullMP.Sync.World
                     room.SetActive(false);
                 }
             }
+            return true;
+        }
+
+        public bool HandleUltrakillEventInvokeCoop(UltrakillEvent ev)
+        {
+            if (!_session.IsConnected || ev == null) return false;
+            if (MpRuntime.Instance == null || MpRuntime.Instance.Players.Avatars.Count == 0)
+                return false;
+
+            // If this event re-activates any deferred room, cancel its pending deactivation immediately
+            if (ev.toActivateObjects != null && _deferredDeactivateRooms.Count > 0)
+            {
+                for (int i = 0; i < ev.toActivateObjects.Length; i++)
+                {
+                    GameObject act = ev.toActivateObjects[i];
+                    if (act != null) _deferredDeactivateRooms.Remove(act);
+                }
+            }
+
+            GameObject[] toDeact = ev.toDisActivateObjects;
+            if (toDeact == null || toDeact.Length == 0) return false;
+
+            // Fast pre-check: does toDisActivateObjects contain ANY active room candidate?
+            bool anyCandidate = false;
+            for (int i = 0; i < toDeact.Length; i++)
+            {
+                GameObject go = toDeact[i];
+                if (go == null || !go.activeInHierarchy) continue;
+                RoomBoundsCache info = GetOrBuildRoomBounds(go, forceRoom: false);
+                if (info.IsRoomCandidate)
+                {
+                    anyCandidate = true;
+                    break;
+                }
+            }
+            if (!anyCandidate) return false;
+
+            string myScene = SessionManager.GetSafeSceneName();
+            CheckPoint curCp = MonoSingleton<StatsManager>.Instance != null ? MonoSingleton<StatsManager>.Instance.currentCheckPoint : null;
+            bool anyDead = AnySameScenePlayerDead(myScene);
+            LayerMask envMask = LayerMaskDefaults.Get(LMD.Environment);
+            GatherAlivePlayerPositions(myScene);
+
+            bool deferredAny = false;
+            for (int i = 0; i < toDeact.Length; i++)
+            {
+                GameObject go = toDeact[i];
+                if (go == null || !go.activeInHierarchy) continue;
+                RoomBoundsCache info = GetOrBuildRoomBounds(go, forceRoom: false);
+                if (info.IsRoomCandidate && IsRoomOccupied(go, info, curCp, anyDead, envMask))
+                {
+                    if (!_deferredDeactivateRooms.ContainsKey(go))
+                        DeferredRoomsProtectedCount++;
+                    _deferredDeactivateRooms[go] = 0;
+                    deferredAny = true;
+                }
+            }
+            if (!deferredAny) return false;
+
+            // Execute remaining UltrakillEvent actions identically to vanilla, skipping only the occupied rooms!
+            for (int i = 0; i < toDeact.Length; i++)
+            {
+                GameObject go = toDeact[i];
+                if (go != null && !_deferredDeactivateRooms.ContainsKey(go))
+                {
+                    go.SetActive(false);
+                }
+            }
+            if (ev.toActivateObjects != null)
+            {
+                for (int i = 0; i < ev.toActivateObjects.Length; i++)
+                {
+                    GameObject act = ev.toActivateObjects[i];
+                    if (act != null) act.SetActive(true);
+                }
+            }
+            ev.onActivate?.Invoke();
             return true;
         }
 
@@ -574,12 +775,13 @@ namespace UltrakillFullMP.Sync.World
             string myScene = SessionManager.GetSafeSceneName();
             CheckPoint curCp = MonoSingleton<StatsManager>.Instance != null ? MonoSingleton<StatsManager>.Instance.currentCheckPoint : null;
             bool anyDead = AnySameScenePlayerDead(myScene);
-            GatherPlayerOccupiedTransforms(includeLocalPlayer: true, myScene);
+            LayerMask envMask = LayerMaskDefaults.Get(LMD.Environment);
+            GatherAlivePlayerPositions(myScene);
 
             _tmpDeferredCheck.Clear();
-            foreach (GameObject room in _deferredDeactivateRooms)
+            foreach (var kv in _deferredDeactivateRooms)
             {
-                _tmpDeferredCheck.Add(room);
+                _tmpDeferredCheck.Add(kv.Key);
             }
             for (int i = 0; i < _tmpDeferredCheck.Count; i++)
             {
@@ -589,10 +791,24 @@ namespace UltrakillFullMP.Sync.World
                     _deferredDeactivateRooms.Remove(room);
                     continue;
                 }
-                if (!IsRoomNeededFromProbe(room, curCp, anyDead))
+                RoomBoundsCache info = GetOrBuildRoomBounds(room, forceRoom: true);
+                if (IsRoomOccupied(room, info, curCp, anyDead, envMask))
                 {
-                    _deferredDeactivateRooms.Remove(room);
-                    room.SetActive(false);
+                    _deferredDeactivateRooms[room] = 0;
+                }
+                else
+                {
+                    int strikes = _deferredDeactivateRooms[room] + 1;
+                    if (strikes >= 2)
+                    {
+                        _deferredDeactivateRooms.Remove(room);
+                        room.SetActive(false);
+                        DeferredRoomsUnloadedCount++;
+                    }
+                    else
+                    {
+                        _deferredDeactivateRooms[room] = strikes;
+                    }
                 }
             }
         }
@@ -662,8 +878,20 @@ namespace UltrakillFullMP.Sync.World
         private static bool Prefix(Door __instance)
         {
             if (MpRuntime.Instance == null || !MpRuntime.Instance.Session.IsConnected) return true;
-            // Per-room bounds culling with deferred deactivation once teammates leave old rooms.
+            // Smart zero-alloc cached-bounds + deferred deactivation while any teammate is inside or jumping above the room.
             if (MpRuntime.Instance.Doors.HandleDoorOptimizeCoop(__instance))
+                return false;
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(UltrakillEvent), nameof(UltrakillEvent.Invoke))]
+    internal static class Patch_UltrakillEvent_Invoke
+    {
+        private static bool Prefix(UltrakillEvent __instance)
+        {
+            if (MpRuntime.Instance == null || !MpRuntime.Instance.Session.IsConnected) return true;
+            if (MpRuntime.Instance.Doors.HandleUltrakillEventInvokeCoop(__instance))
                 return false;
             return true;
         }
@@ -682,6 +910,16 @@ namespace UltrakillFullMP.Sync.World
     [HarmonyPatch(typeof(ActivateNextWave), nameof(ActivateNextWave.AddDeadEnemy))]
     internal static class Patch_ActivateNextWave_AddDeadEnemy
     {
+        private static bool Prefix()
+        {
+            // Host is the single source of truth for arena wave dead-enemy counts.
+            // Without this guard, out-of-order WaveAdvance + EnemyDeath packets double-count a kill on Client
+            // and prematurely unlock arena doors while 1+ enemies are still alive.
+            if (MpRuntime.Instance != null && MpRuntime.Instance.Session.IsClient && !DoorAndArenaSync.IsApplyingRemoteWaveAdvance)
+                return false;
+            return true;
+        }
+
         private static void Postfix(ActivateNextWave __instance)
         {
             if (SyncScope.IsApplyingRemote || MpRuntime.Instance == null || !MpRuntime.Instance.Session.IsHost) return;

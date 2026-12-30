@@ -17,12 +17,14 @@ namespace UltrakillFullMP.Sync.World
         private string _queuedSceneName;
         private bool _queuedForceReload;
         private float _sceneLoadedAt;
+        private int _hostLoadedEpoch;
         private bool _checkedMissedActivator;
         private static readonly AccessTools.FieldRef<PlayerActivator, bool> F_PaActivated =
             AccessTools.FieldRefAccess<PlayerActivator, bool>("activated");
         internal bool SuppressNextLoadSceneAsync;
         private float _lastClientNextLevelRequestTime;
         public bool IsLevelFinishing { get; private set; }
+        public bool IsTransitioningScene => IsLevelFinishing || (_session.IsHost && _hostLoadedEpoch != _session.SceneEpoch);
         public string LastCommandedScene { get; private set; } = "";
         public string QueuedScene => _queuedSceneName;
         public int ClientRestartBlockedCount { get; private set; }
@@ -48,12 +50,17 @@ namespace UltrakillFullMP.Sync.World
             SuppressNextLoadSceneAsync = false;
             _lastClientNextLevelRequestTime = 0f;
             _sceneLoadedAt = Time.realtimeSinceStartup;
+            _hostLoadedEpoch = _session.SceneEpoch;
             _checkedMissedActivator = false;
             if (!_session.IsConnected) return;
+            byte myId = _session.LocalPlayerId;
+            int epoch = _session.SceneEpoch;
+            if (_session.Players.TryGetValue(myId, out PlayerInfo me))
+            {
+                me.SceneName = sceneName;
+            }
             if (_session.IsClient)
             {
-                byte myId = _session.LocalPlayerId;
-                int epoch = _session.SceneEpoch;
                 _session.SendToHost(PacketType.SceneLoadedAck, DeliveryChannel.ReliableOrdered, w =>
                 {
                     w.WriteByte(myId);
@@ -64,6 +71,12 @@ namespace UltrakillFullMP.Sync.World
             else if (_session.IsHost)
             {
                 _loadedPeers.Add(0);
+                _session.SendToAllClients(PacketType.SceneLoadedAck, DeliveryChannel.ReliableOrdered, w =>
+                {
+                    w.WriteByte(0);
+                    w.WriteString(sceneName);
+                    w.WriteInt(epoch);
+                });
             }
         }
 
@@ -301,6 +314,7 @@ namespace UltrakillFullMP.Sync.World
                 : SessionManager.GetSafeSceneName();
             if (string.IsNullOrEmpty(cur) || cur == "Main Menu" || cur == "Bootstrap" || cur == "Intro") return;
 
+            IsLevelFinishing = true;
             _session.SceneEpoch++;
             _session.RandomSeed = UnityEngine.Random.Range(1, int.MaxValue);
             LastCommandedScene = cur;
@@ -309,6 +323,12 @@ namespace UltrakillFullMP.Sync.World
             _waitingForPeers = _session.Transport.ConnectedPeerCount > 0;
             _barrierStartTime = Time.realtimeSinceStartup;
             SuppressNextLoadSceneAsync = true;
+
+            // Immediately clear old-run snapshot caches so a fast-reloading client can NEVER receive
+            // stale pre-restart deaths, doors, arenas, or activators while Host is still reloading!
+            MpRuntime.Instance?.Doors?.OnSceneLoaded();
+            MpRuntime.Instance?.CheckpointSync?.OnSceneLoaded();
+            MpRuntime.Instance?.Enemies?.OnSceneLoaded(false);
 
             _session.SendToAllClients(PacketType.SceneLoadCmd, DeliveryChannel.ReliableOrdered, w =>
             {
@@ -353,6 +373,7 @@ namespace UltrakillFullMP.Sync.World
                 ? angryPayload
                 : SessionManager.GetSafeSceneName();
             _session.SceneEpoch++;
+            _hostLoadedEpoch = _session.SceneEpoch;
             _session.SendToAllClients(PacketType.SceneLoadCmd, DeliveryChannel.ReliableOrdered, w =>
             {
                 w.WriteString(cur);
@@ -590,7 +611,6 @@ namespace UltrakillFullMP.Sync.World
 
         private void OnSceneLoadedAckReceived(byte fromPeer, NetReader r)
         {
-            if (!_session.IsHost) return;
             byte pid = r.ReadByte();
             string scene = r.ReadString();
             int epoch = r.ReadInt();
@@ -598,15 +618,36 @@ namespace UltrakillFullMP.Sync.World
             {
                 info.SceneName = scene;
             }
-            if (epoch == _session.SceneEpoch)
+            if (_session.IsHost)
             {
-                _loadedPeers.Add(pid);
-                if (_loadedPeers.Count >= _session.PlayerCount)
+                // Relay scene change to all other clients so everyone immediately hides/removes avatars of peers who left the level
+                _session.SendToAllClients(PacketType.SceneLoadedAck, DeliveryChannel.ReliableOrdered, w =>
                 {
-                    _waitingForPeers = false;
-                }
+                    w.WriteByte(pid);
+                    w.WriteString(scene);
+                    w.WriteInt(epoch);
+                }, fromPeer);
             }
-            // Send snapshot of current doors/arenas/enemies/CG/world to newly arrived peer
+            MpRuntime.Instance?.Players?.OnPeerSceneChanged(pid, scene);
+
+            if (!_session.IsHost) return;
+            if (epoch != _session.SceneEpoch)
+                return;
+            if (string.IsNullOrEmpty(scene) || scene == "Main Menu" || scene == "Bootstrap" || scene == "Intro")
+                return;
+
+            _loadedPeers.Add(pid);
+            if (_loadedPeers.Count >= _session.PlayerCount)
+            {
+                _waitingForPeers = false;
+            }
+            // NEVER send a late-join snapshot while Host is still transitioning/reloading into this epoch,
+            // or during the first 1.0s of a synchronized restart/level-load (prevents pre-restart state leakage!).
+            if (IsTransitioningScene || _hostLoadedEpoch != _session.SceneEpoch)
+                return;
+            if (Time.realtimeSinceStartup - _sceneLoadedAt < 1.0f)
+                return;
+
             MpRuntime.Instance?.SendLateJoinSnapshotToPeer(pid);
         }
     }

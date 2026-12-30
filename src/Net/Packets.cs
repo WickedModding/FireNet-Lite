@@ -106,6 +106,7 @@ namespace UltrakillFullMP.Net
         BossState = 66,
         EnemyIdolLink = 67,
         EnemyWake = 68,
+        EnemyReconcile = 69,
 
         // World (80..119)
         DoorState = 80,

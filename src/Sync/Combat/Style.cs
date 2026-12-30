@@ -183,7 +183,7 @@ namespace UltrakillFullMP.Sync.Combat
         public void RecordHostEnemyKill(byte attackerPeerId, EnemyIdentifier eid = null, uint netId = 0u)
         {
             if (!_session.IsHost) return;
-            if (eid != null && (eid.puppet || eid.dontCountAsKills)) return;
+            if (eid != null && (eid.puppet || eid.dontCountAsKills || eid.GetComponent<MinosArm>() != null)) return;
             if (netId != 0u && !_countedEnemyIds.Add(netId)) return;
 
             StatsManager sm = MonoSingleton<StatsManager>.Instance;

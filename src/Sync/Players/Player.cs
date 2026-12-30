@@ -114,6 +114,33 @@ namespace UltrakillFullMP.Sync.Players
             Avatars.Clear();
         }
 
+        public void OnPeerSceneChanged(byte peerId, string newScene)
+        {
+            if (peerId == _session.LocalPlayerId) return;
+            if (_session.Players.TryGetValue(peerId, out PlayerInfo info))
+            {
+                info.SceneName = newScene ?? "";
+            }
+            if (Avatars.TryGetValue(peerId, out RemotePlayerAvatar av))
+            {
+                string curScene = SessionManager.GetSafeSceneName();
+                bool sameScene = string.IsNullOrEmpty(newScene) || newScene == curScene;
+                if (!sameScene)
+                {
+                    if (av != null)
+                    {
+                        av.UnregisterTargetTracker();
+                        UnityEngine.Object.Destroy(av.gameObject);
+                    }
+                    Avatars.Remove(peerId);
+                }
+                else if (av != null)
+                {
+                    av.SceneName = newScene;
+                }
+            }
+        }
+
         private void HandlePlayerLeft(byte peerId, string reason)
         {
             if (Avatars.TryGetValue(peerId, out RemotePlayerAvatar av))
@@ -195,21 +222,38 @@ namespace UltrakillFullMP.Sync.Players
             if (retryPortal) _nextPortalRetry = now + 2.0f;
             string curScene = SessionManager.GetSafeSceneName();
 
+            List<byte> staleScenePeers = null;
             foreach (var kv in Avatars)
             {
                 RemotePlayerAvatar av = kv.Value;
                 if (av == null) continue;
+                string peerScene = av.SceneName;
+                if (_session.Players.TryGetValue(kv.Key, out PlayerInfo pInfo) && !string.IsNullOrEmpty(pInfo.SceneName))
+                {
+                    peerScene = pInfo.SceneName;
+                    av.SceneName = peerScene;
+                }
+                bool sameScene = string.IsNullOrEmpty(peerScene) || peerScene == curScene;
+                if (!sameScene)
+                {
+                    av.UnregisterTargetTracker();
+                    UnityEngine.Object.Destroy(av.gameObject);
+                    if (staleScenePeers == null) staleScenePeers = new List<byte>(2);
+                    staleScenePeers.Add(kv.Key);
+                    continue;
+                }
                 if (retryPortal && (!av.IsTargetTrackerRegistered || !av.HasPortalAwareRenderer))
                 {
                     av.TryRegisterPortalAndTargetSystems();
                 }
-                bool sameScene = string.IsNullOrEmpty(av.SceneName) || av.SceneName == curScene;
-                if (av.gameObject.activeSelf != sameScene)
-                    av.gameObject.SetActive(sameScene);
-                if (sameScene)
-                {
-                    av.SampleAndApply(st.JitterMs);
-                }
+                if (!av.gameObject.activeSelf)
+                    av.gameObject.SetActive(true);
+                av.SampleAndApply(st.JitterMs);
+            }
+            if (staleScenePeers != null)
+            {
+                for (int i = 0; i < staleScenePeers.Count; i++)
+                    Avatars.Remove(staleScenePeers[i]);
             }
         }
 
@@ -552,7 +596,10 @@ namespace UltrakillFullMP.Sync.Players
                 return;
             string curScene = SessionManager.GetSafeSceneName();
             if (!string.IsNullOrEmpty(scene) && scene != curScene)
+            {
+                OnPeerSceneChanged(playerId, scene);
                 return;
+            }
 
             RemotePlayerAvatar av = GetOrCreateAvatar(playerId);
             av.SceneName = scene;

@@ -540,7 +540,12 @@ namespace UltrakillFullMP.UI
                     Image fillImg = sl.fillRect.GetComponent<Image>();
                     if (fillImg != null) fillImg.color = fillTint.Value;
                 }
-                sl.onValueChanged.AddListener(v => onChanged?.Invoke(v));
+                UpdateSliderFillVisibility(sl);
+                sl.onValueChanged.AddListener(v =>
+                {
+                    UpdateSliderFillVisibility(sl);
+                    onChanged?.Invoke(v);
+                });
             }
             if (svt != null)
             {
@@ -553,6 +558,14 @@ namespace UltrakillFullMP.UI
                 svt.maxColor = new Color(0f, 0f, 0f, 0f);
             }
             return sl;
+        }
+
+        private static void UpdateSliderFillVisibility(Slider sl)
+        {
+            if (sl == null || sl.fillRect == null) return;
+            Image fillImg = sl.fillRect.GetComponent<Image>();
+            if (fillImg != null)
+                fillImg.enabled = sl.normalizedValue > 0.0001f;
         }
 
         private void AddAvatarPickerRow(Transform parent)
@@ -1430,14 +1443,14 @@ namespace UltrakillFullMP.UI
         {
             _suppressControlCallbacks = true;
             if (_skinPresetDropdown != null) _skinPresetDropdown.SetValueWithoutNotify(_ui.SkinPresetIndex);
-            if (_bodyRSlider != null) _bodyRSlider.SetValueWithoutNotify(_ui.BodyColor.r);
-            if (_bodyGSlider != null) _bodyGSlider.SetValueWithoutNotify(_ui.BodyColor.g);
-            if (_bodyBSlider != null) _bodyBSlider.SetValueWithoutNotify(_ui.BodyColor.b);
+            if (_bodyRSlider != null) { _bodyRSlider.SetValueWithoutNotify(_ui.BodyColor.r); UpdateSliderFillVisibility(_bodyRSlider); }
+            if (_bodyGSlider != null) { _bodyGSlider.SetValueWithoutNotify(_ui.BodyColor.g); UpdateSliderFillVisibility(_bodyGSlider); }
+            if (_bodyBSlider != null) { _bodyBSlider.SetValueWithoutNotify(_ui.BodyColor.b); UpdateSliderFillVisibility(_bodyBSlider); }
             if (_bodyColorSwatchImg != null) _bodyColorSwatchImg.color = _ui.BodyColor;
             if (_bodyColorHexText != null) _bodyColorHexText.text = "#" + ColorUtility.ToHtmlStringRGB(_ui.BodyColor);
-            if (_wingRSlider != null) _wingRSlider.SetValueWithoutNotify(_ui.WingColor.r);
-            if (_wingGSlider != null) _wingGSlider.SetValueWithoutNotify(_ui.WingColor.g);
-            if (_wingBSlider != null) _wingBSlider.SetValueWithoutNotify(_ui.WingColor.b);
+            if (_wingRSlider != null) { _wingRSlider.SetValueWithoutNotify(_ui.WingColor.r); UpdateSliderFillVisibility(_wingRSlider); }
+            if (_wingGSlider != null) { _wingGSlider.SetValueWithoutNotify(_ui.WingColor.g); UpdateSliderFillVisibility(_wingGSlider); }
+            if (_wingBSlider != null) { _wingBSlider.SetValueWithoutNotify(_ui.WingColor.b); UpdateSliderFillVisibility(_wingBSlider); }
             if (_wingColorSwatchImg != null) _wingColorSwatchImg.color = _ui.WingColor;
             if (_wingColorHexText != null) _wingColorHexText.text = "#" + ColorUtility.ToHtmlStringRGB(_ui.WingColor);
             _suppressControlCallbacks = false;

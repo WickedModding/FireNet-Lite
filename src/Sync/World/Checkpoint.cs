@@ -115,6 +115,7 @@ namespace UltrakillFullMP.Sync.World
                 }, fromPeer);
             }
             if (SessionManager.IsActiveSceneLoadingOrNonLevel()) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             CheckPoint cp = _registry.Resolve(_registry.CheckPoints, id);
             if (cp != null && !cp.activated)
             {
@@ -130,6 +131,8 @@ namespace UltrakillFullMP.Sync.World
         private void OnCheckpointRespawnReceived(byte fromPeer, NetReader r)
         {
             ulong id = r.ReadULong();
+            if (SessionManager.IsActiveSceneLoadingOrNonLevel()) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             CheckPoint cp = _registry.Resolve(_registry.CheckPoints, id);
             if (cp == null && MonoSingleton<StatsManager>.Instance != null)
                 cp = MonoSingleton<StatsManager>.Instance.currentCheckPoint;

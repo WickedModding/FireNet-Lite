@@ -137,6 +137,8 @@ namespace UltrakillFullMP.Sync.Enemies
         private void OnEnemyBatchReceived(byte fromPeer, NetReader r)
         {
             if (_session.IsHost) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
             uint tick = r.ReadUInt();
             int count = r.ReadByte();
             float now = Time.realtimeSinceStartup;
@@ -155,8 +157,13 @@ namespace UltrakillFullMP.Sync.Enemies
                 float radTier = anyRad ? r.ReadFloat() : 1f;
 
                 if (_deadNetIds.Contains(netId)) continue;
-                if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st.Eid == null)
+                if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st.Eid == null ||
+                    (!st.IsDynamic && (StablePathId.IsInCheckpointTemplate(st.Eid.transform) || st.Eid.transform.position.x > 8000f)))
                 {
+                    if (st?.Eid != null && (StablePathId.IsInCheckpointTemplate(st.Eid.transform) || st.Eid.transform.position.x > 8000f))
+                    {
+                        PruneInvalidEntries();
+                    }
                     QueueMissingEnemyResolve(netId);
                     continue;
                 }
@@ -178,6 +185,10 @@ namespace UltrakillFullMP.Sync.Enemies
                 st.TargetAnimHash = animHash;
                 st.TargetAnimTime = animTime;
                 st.LastSeenSnapshotTime = now;
+                st.UnseenWakeAttempts = 0;
+                _missingResolveQueue.Remove(netId);
+                _missingFirstSeenAt.Remove(netId);
+                _missingLastReqAt.Remove(netId);
                 if (!eid.dead && _activeClientIds.Add(st.NetId))
                 {
                     _activeClientStates.Add(st);
@@ -185,11 +196,12 @@ namespace UltrakillFullMP.Sync.Enemies
 
                 if (eid.dead) continue;
 
+                Enemy liveBase = ResolveBaseEnemy(eid, st);
                 bool dontDie = (flags & FlagDontDie) != 0;
                 float clampedHp = dontDie ? hp : Mathf.Max(hp, 0.01f);
-                if (Mathf.Abs(clampedHp - st.LastHp) > 0.005f)
+                if (Mathf.Abs(clampedHp - st.LastHp) > 0.005f || Mathf.Abs(clampedHp - eid.health) > 0.05f)
                 {
-                    ApplyEnemyHpDirect(eid, clampedHp);
+                    ApplyEnemyHpDirect(eid, clampedHp, st);
                     st.LastHp = clampedHp;
                 }
 
@@ -216,9 +228,9 @@ namespace UltrakillFullMP.Sync.Enemies
                     }
                 }
 
-                if (st.BaseEnemy != null)
+                if (liveBase != null)
                 {
-                    st.BaseEnemy.parryable = (flags & FlagParryable) != 0;
+                    liveBase.parryable = (flags & FlagParryable) != 0;
                 }
 
                 SyncRadiance(eid, (flags & FlagSpeedBuff) != 0, (flags & FlagHealthBuff) != 0, (flags & FlagDamageBuff) != 0, radTier);
@@ -266,17 +278,324 @@ namespace UltrakillFullMP.Sync.Enemies
             });
         }
 
+        private static bool IsHeuristicReconcileExcluded(EnemyType t)
+        {
+            return t == EnemyType.Wicked || t == EnemyType.Leviathan || t == EnemyType.Minos ||
+                   t == EnemyType.Idol || t == EnemyType.Deathcatcher;
+        }
+
+        private bool IsPeerInSameSceneAsHost(byte peerId)
+        {
+            if (!_session.IsHost) return false;
+            if (!_session.Players.TryGetValue(peerId, out PlayerInfo pi) || pi == null || string.IsNullOrEmpty(pi.SceneName))
+                return false;
+            return string.Equals(pi.SceneName, SessionManager.GetSafeSceneName(), StringComparison.Ordinal);
+        }
+
+        private void SendRebindNetIdToPeer(byte peerId, uint oldClientNetId, uint newHostNetId)
+        {
+            if (!_session.IsHost || oldClientNetId == 0u || newHostNetId == 0u || oldClientNetId == newHostNetId) return;
+            _session.SendPacket(peerId, PacketType.EnemyReconcile, DeliveryChannel.ReliableOrdered, w =>
+            {
+                w.WriteByte(3);
+                w.WriteUInt(oldClientNetId);
+                w.WriteUInt(newHostNetId);
+            });
+        }
+
+        private void RebindEnemyNetId(EnemyNetState st, uint newNetId)
+        {
+            if (st == null || st.Eid == null || newNetId == 0u) return;
+            uint oldId = st.NetId;
+            if (oldId != newNetId)
+            {
+                if (ByNetId.TryGetValue(oldId, out EnemyNetState prev) && prev == st)
+                    ByNetId.Remove(oldId);
+                _activeClientIds.Remove(oldId);
+                st.NetId = newNetId;
+                ByNetId[newNetId] = st;
+            }
+            st.UnseenWakeAttempts = 0;
+            _missingResolveQueue.Remove(newNetId);
+            _missingFirstSeenAt.Remove(newNetId);
+            _missingLastReqAt.Remove(newNetId);
+            _deadNetIds.Remove(newNetId);
+            _pendingDeadNetIds.Remove(newNetId);
+            if (!st.Eid.dead && st.Eid.gameObject.activeInHierarchy && _activeClientIds.Add(newNetId))
+            {
+                if (!_activeClientStates.Contains(st)) _activeClientStates.Add(st);
+            }
+        }
+
+        private EnemyNetState TryFindUnmatchedClientEnemy(EnemyType type, Vector3 pos, float activeRadius, float inactiveRadius)
+        {
+            float now = Time.realtimeSinceStartup;
+            float bestActiveSq = activeRadius * activeRadius;
+            EnemyNetState bestActive = null;
+            float bestInactiveSq = inactiveRadius * inactiveRadius;
+            EnemyNetState bestInactive = null;
+
+            foreach (var kv in ByEid)
+            {
+                EnemyNetState st = kv.Value;
+                EnemyIdentifier eid = kv.Key;
+                if (st == null || eid == null || eid.dead || eid.enemyType != type || st.IsDynamic) continue;
+                if (StablePathId.IsInCheckpointTemplate(eid.transform) || eid.transform.position.x > 8000f) continue;
+
+                float dSq = (eid.transform.position - pos).sqrMagnitude;
+                if (eid.gameObject.activeInHierarchy)
+                {
+                    // Only rebind active enemies that are NOT currently receiving Host snapshots
+                    if (now - st.LastSeenSnapshotTime > 1.0f && dSq < bestActiveSq)
+                    {
+                        bestActiveSq = dSq;
+                        bestActive = st;
+                    }
+                }
+                else
+                {
+                    if (st.LastSeenSnapshotTime <= 0.01f && dSq < bestInactiveSq)
+                    {
+                        bestInactiveSq = dSq;
+                        bestInactive = st;
+                    }
+                }
+            }
+            return bestActive ?? bestInactive;
+        }
+
+        private bool HasNearbyDeadOfType(EnemyType type, Vector3 pos, float radius)
+        {
+            float maxSq = radius * radius;
+            foreach (var kv in ByEid)
+            {
+                EnemyIdentifier eid = kv.Key;
+                if (eid == null || !eid.dead || eid.enemyType != type) continue;
+                if (StablePathId.IsInCheckpointTemplate(eid.transform) || eid.transform.position.x > 8000f) continue;
+                if ((eid.transform.position - pos).sqrMagnitude <= maxSq)
+                    return true;
+            }
+            return false;
+        }
+
+        private bool HasNearbyAliveOfType(EnemyType type, Vector3 pos, float radius)
+        {
+            float maxSq = radius * radius;
+            foreach (var kv in ByEid)
+            {
+                EnemyIdentifier eid = kv.Key;
+                if (eid == null || eid.dead || eid.enemyType != type) continue;
+                if (StablePathId.IsInCheckpointTemplate(eid.transform) || eid.transform.position.x > 8000f) continue;
+                if ((eid.transform.position - pos).sqrMagnitude <= maxSq)
+                    return true;
+            }
+            return false;
+        }
+
+        private void OnEnemyReconcileReceived(byte fromPeer, NetReader r)
+        {
+            if (r.Remaining < 1) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
+            byte op = r.ReadByte();
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
+
+            if (op == 1)
+            {
+                // Client -> Host: RequestMissing(hostNetId)
+                if (!_session.IsHost || r.Remaining < 4) return;
+                uint hostNetId = r.ReadUInt();
+                if (_deadNetIds.Contains(hostNetId))
+                {
+                    _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
+                    {
+                        w.WriteUInt(hostNetId);
+                        w.WriteBool(false);
+                        w.WriteVector3(Vector3.zero);
+                    });
+                    return;
+                }
+                if (!ByNetId.TryGetValue(hostNetId, out EnemyNetState st) || st?.Eid == null ||
+                    (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform)))
+                    return;
+
+                EnemyIdentifier e = st.Eid;
+                if (e.dead)
+                {
+                    _deadNetIds.Add(hostNetId);
+                    _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
+                    {
+                        w.WriteUInt(hostNetId);
+                        w.WriteBool(e.exploded);
+                        w.WriteVector3(Vector3.zero);
+                        w.WriteByte(st.LastAttackerPeerId);
+                    });
+                    return;
+                }
+
+                ushort flags = 0;
+                if (e.sandified) flags |= FlagSandified;
+                if (e.blessed) flags |= FlagBlessed;
+                if (e.puppet) flags |= FlagPuppet;
+                if (e.speedBuff) flags |= FlagSpeedBuff;
+                if (e.healthBuff) flags |= FlagHealthBuff;
+                if (e.damageBuff) flags |= FlagDamageBuff;
+                Enemy liveBase = ResolveBaseEnemy(e, st);
+                if (liveBase != null && liveBase.dontDie) flags |= FlagDontDie;
+
+                Vector3 pos = e.transform.position;
+                Quaternion rot = e.transform.rotation;
+                float hp = ReadEnemyHealth(st);
+                float radTier = e.radianceTier;
+                string cleanName = StablePathId.CleanName(e.gameObject.name);
+                bool activeInHierarchy = e.gameObject.activeInHierarchy;
+
+                _session.SendPacket(fromPeer, PacketType.EnemyReconcile, DeliveryChannel.ReliableOrdered, w =>
+                {
+                    w.WriteByte(2);
+                    w.WriteUInt(hostNetId);
+                    w.WriteInt((int)e.enemyType);
+                    w.WriteVector3(pos);
+                    w.WriteQuaternionCompact(rot);
+                    w.WriteFloat(hp);
+                    w.WriteUShort(flags);
+                    w.WriteFloat(radTier);
+                    w.WriteString(cleanName ?? "");
+                    w.WriteBool(activeInHierarchy);
+                });
+                return;
+            }
+
+            if (op == 2)
+            {
+                // Host -> Client: SyncOrSpawn(hostNetId, type, pos, rot, hp, flags, radTier, prefabName, activeInHierarchy)
+                if (!_session.IsClient || SessionManager.IsActiveSceneLoadingOrNonLevel()) return;
+                uint hostNetId = r.ReadUInt();
+                EnemyType enemyType = (EnemyType)r.ReadInt();
+                Vector3 pos = r.ReadVector3();
+                Quaternion rot = r.ReadQuaternionCompact();
+                float hp = r.ReadFloat();
+                ushort flags = r.ReadUShort();
+                float radTier = r.ReadFloat();
+                string prefabName = r.ReadString();
+                bool activeInHierarchy = r.ReadBool();
+
+                if (_deadNetIds.Contains(hostNetId)) return;
+
+                if (ByNetId.TryGetValue(hostNetId, out EnemyNetState existing) && existing?.Eid != null &&
+                    !existing.Eid.dead && !StablePathId.IsInCheckpointTemplate(existing.Eid.transform))
+                {
+                    if (activeInHierarchy && !existing.Eid.gameObject.activeInHierarchy)
+                        WakeEnemy(existing.Eid);
+                    if (hp > 0f) ApplyEnemyHpDirect(existing.Eid, hp, existing);
+                    existing.TargetPos = pos;
+                    existing.TargetRot = rot;
+                    existing.HasTargetPose = true;
+                    existing.LastSeenSnapshotTime = Time.realtimeSinceStartup;
+                    existing.UnseenWakeAttempts = 0;
+                    _missingResolveQueue.Remove(hostNetId);
+                    _missingFirstSeenAt.Remove(hostNetId);
+                    _missingLastReqAt.Remove(hostNetId);
+                    return;
+                }
+
+                // 1. First try matching an unmatched local enemy of the same type near Host's position (fixes sibling-index / Clone ID drift)
+                bool isBoss = IsUniqueBossType(enemyType);
+                EnemyNetState match = TryFindUnmatchedClientEnemy(enemyType, pos, isBoss ? 45f : 18f, isBoss ? 40f : 12f);
+                if (match != null && match.Eid != null)
+                {
+                    uint prevId = match.NetId;
+                    RebindEnemyNetId(match, hostNetId);
+                    if (activeInHierarchy && !match.Eid.gameObject.activeInHierarchy)
+                        WakeEnemy(match.Eid);
+                    if (hp > 0f) ApplyEnemyHpDirect(match.Eid, hp, match);
+                    match.TargetPos = pos;
+                    match.TargetRot = rot;
+                    match.HasTargetPose = true;
+                    match.LastSeenSnapshotTime = Time.realtimeSinceStartup;
+                    Plugin.Log?.LogInfo($"[EnemySync] Rebound local {enemyType} (#{prevId} -> #{hostNetId}) near {pos}");
+                    return;
+                }
+
+                // 2. No local enemy exists (e.g. host-only runtime spawn in custom level): spawn a synced fallback copy!
+                if (!activeInHierarchy || IsHeuristicReconcileExcluded(enemyType)) return;
+                bool spd = (flags & FlagSpeedBuff) != 0;
+                bool hpb = (flags & FlagHealthBuff) != 0;
+                bool dmg = (flags & FlagDamageBuff) != 0;
+                bool puppet = (flags & FlagPuppet) != 0;
+                bool sand = (flags & FlagSandified) != 0;
+                GameObject go;
+                using (PerfProfiler.EnterExternalGameCall())
+                {
+                    go = SpawnEnemyPrefab(enemyType, pos, rot, spd, hpb, dmg, puppet, sand, radTier, prefabName, false, true);
+                }
+                if (go == null) return;
+                EnemyIdentifier spawnedEid = go.GetComponentInChildren<EnemyIdentifier>(true);
+                if (spawnedEid != null)
+                {
+                    EnemyNetState spawnedSt = RegisterOrGetEnemy(spawnedEid, hostNetId, isDynamic: true);
+                    if (hp > 0f) ApplyEnemyHpDirect(spawnedEid, hp, spawnedSt);
+                    if (spawnedSt != null)
+                    {
+                        spawnedSt.TargetPos = pos;
+                        spawnedSt.TargetRot = rot;
+                        spawnedSt.HasTargetPose = true;
+                        spawnedSt.LastSeenSnapshotTime = Time.realtimeSinceStartup;
+                        if (_activeClientIds.Add(hostNetId) && !_activeClientStates.Contains(spawnedSt))
+                            _activeClientStates.Add(spawnedSt);
+                    }
+                    _missingResolveQueue.Remove(hostNetId);
+                    _missingFirstSeenAt.Remove(hostNetId);
+                    _missingLastReqAt.Remove(hostNetId);
+                    _totalSpawnEventsReceived++;
+                    Plugin.Log?.LogInfo($"[EnemySync] Spawned missing host enemy {enemyType} (#{hostNetId}) at {pos}");
+                }
+                return;
+            }
+
+            if (op == 3)
+            {
+                // Host -> Client: RebindNetId(oldClientNetId, newHostNetId)
+                if (!_session.IsClient || r.Remaining < 8) return;
+                uint oldClientNetId = r.ReadUInt();
+                uint newHostNetId = r.ReadUInt();
+                if (oldClientNetId == 0u || newHostNetId == 0u || oldClientNetId == newHostNetId) return;
+                if (ByNetId.TryGetValue(newHostNetId, out EnemyNetState existingTarget) &&
+                    existingTarget?.Eid != null && !existingTarget.Eid.dead &&
+                    existingTarget.Eid.gameObject.activeInHierarchy &&
+                    !StablePathId.IsInCheckpointTemplate(existingTarget.Eid.transform))
+                {
+                    // Target ID already has a live active local enemy; do not clobber it.
+                    return;
+                }
+                if (ByNetId.TryGetValue(oldClientNetId, out EnemyNetState oldSt) && oldSt?.Eid != null && !oldSt.Eid.dead)
+                {
+                    RebindEnemyNetId(oldSt, newHostNetId);
+                    oldSt.LastSeenSnapshotTime = Time.realtimeSinceStartup;
+                    Plugin.Log?.LogInfo($"[EnemySync] Rebound client enemy #{oldClientNetId} -> host #{newHostNetId} ({oldSt.Eid.enemyType})");
+                }
+            }
+        }
+
         private void OnEnemyWakeReceived(byte fromPeer, NetReader r)
         {
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             uint netId = r.ReadUInt();
+            bool hasMeta = r.Remaining >= 17;
+            EnemyType clientType = hasMeta ? (EnemyType)r.ReadInt() : EnemyType.Filth;
+            Vector3 clientPos = hasMeta ? r.ReadVector3() : Vector3.zero;
+            byte attempt = hasMeta ? r.ReadByte() : (byte)1;
+
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
+
             if (_session.IsClient)
             {
                 if (_deadNetIds.Contains(netId)) return;
-                if (!ByNetId.TryGetValue(netId, out EnemyNetState cst) || cst.Eid == null)
+                if (!ByNetId.TryGetValue(netId, out EnemyNetState cst) || cst.Eid == null ||
+                    StablePathId.IsInCheckpointTemplate(cst.Eid.transform))
                 {
                     if (Time.realtimeSinceStartup >= _nextWakeScanTime)
                     {
-                        _nextWakeScanTime = Time.realtimeSinceStartup + 5.0f;
+                        _nextWakeScanTime = Time.realtimeSinceStartup + 3.0f;
                         using (PerfProfiler.EnterExternalGameCall())
                         {
                             ScanSceneEnemies();
@@ -305,31 +624,85 @@ namespace UltrakillFullMP.Sync.Enemies
                 });
                 return;
             }
-            if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st.Eid == null) return;
-            if (StablePathId.IsInCheckpointTemplate(st.Eid.transform)) return;
-            if (st.Eid.dead)
+
+            if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st?.Eid == null ||
+                (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform)))
             {
-                _deadNetIds.Add(netId);
+                float now = Time.realtimeSinceStartup;
+                if (now - _lastHostWakeRescanAt >= 2.5f)
+                {
+                    _lastHostWakeRescanAt = now;
+                    using (PerfProfiler.EnterExternalGameCall())
+                    {
+                        ScanSceneEnemies();
+                    }
+                    ByNetId.TryGetValue(netId, out st);
+                }
+            }
+
+            if (st != null && st.Eid != null && (st.IsDynamic || !StablePathId.IsInCheckpointTemplate(st.Eid.transform)))
+            {
+                if (st.Eid.dead)
+                {
+                    _deadNetIds.Add(netId);
+                    _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
+                    {
+                        w.WriteUInt(netId);
+                        w.WriteBool(st.Eid.exploded);
+                        w.WriteVector3(Vector3.zero);
+                    });
+                    return;
+                }
+                if (!st.Eid.gameObject.activeInHierarchy)
+                {
+                    using (PerfProfiler.EnterExternalGameCall())
+                    {
+                        WakeEnemy(st.Eid);
+                    }
+                }
+                st.LastSentTime = 0f;
+                return;
+            }
+
+            // Host has no exact netId match: try matching by (enemyType, pos) or safely reaping a confirmed Client-only ghost!
+            if (!hasMeta) return;
+            bool isBoss = IsUniqueBossType(clientType);
+            EnemyNetState nearAlive = FindNearestAliveByType(clientType, clientPos, isBoss ? 38f : 14f);
+            if (nearAlive != null && nearAlive.Eid != null && !StablePathId.IsInCheckpointTemplate(nearAlive.Eid.transform))
+            {
+                if (!nearAlive.Eid.gameObject.activeInHierarchy)
+                {
+                    using (PerfProfiler.EnterExternalGameCall())
+                    {
+                        WakeEnemy(nearAlive.Eid);
+                    }
+                }
+                nearAlive.LastSentTime = 0f;
+                SendRebindNetIdToPeer(fromPeer, netId, nearAlive.NetId);
+                return;
+            }
+
+            if (IsHeuristicReconcileExcluded(clientType)) return;
+            if (!IsPeerInSameSceneAsHost(fromPeer)) return;
+            if (Time.realtimeSinceStartup - _sceneEnteredAt < 4.0f) return;
+
+            bool deadNearby = HasNearbyDeadOfType(clientType, clientPos, 18f);
+            if (deadNearby || attempt >= 3)
+            {
+                Plugin.Log?.LogInfo($"[EnemySync] Reaping client-only ghost {clientType} (#{netId}, attempt={attempt}, deadNearby={deadNearby}) at {clientPos}");
                 _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
                 {
                     w.WriteUInt(netId);
-                    w.WriteBool(st.Eid.exploded);
+                    w.WriteBool(false);
                     w.WriteVector3(Vector3.zero);
                 });
-                return;
-            }
-            if (!st.Eid.gameObject.activeInHierarchy)
-            {
-                using (PerfProfiler.EnterExternalGameCall())
-                {
-                    WakeEnemy(st.Eid);
-                }
             }
         }
 
         private void OnEnemySpawnReceived(byte fromPeer, NetReader r)
         {
             if (_session.IsHost) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             uint netId = r.ReadUInt();
             EnemyType enemyType = (EnemyType)r.ReadInt();
             Vector3 pos = r.ReadVector3();
@@ -651,6 +1024,7 @@ namespace UltrakillFullMP.Sync.Enemies
         public void BroadcastEnemyDeath(uint netId, bool exploded, Vector3 force, byte killerPeerId = 255)
         {
             if (!_session.IsHost || netId == 0u) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
             _deadNetIds.Add(netId);
             if (ByNetId.TryGetValue(netId, out EnemyNetState dst) && dst?.Eid != null && IsUniqueBossType(dst.Eid.enemyType))
             {
@@ -667,20 +1041,31 @@ namespace UltrakillFullMP.Sync.Enemies
 
         private EnemyNetState FindNearestAliveByType(EnemyType type, Vector3 pos, float maxDist)
         {
-            float bestSq = maxDist * maxDist;
-            EnemyNetState best = null;
+            float bestActiveSq = maxDist * maxDist;
+            EnemyNetState bestActive = null;
+            float bestInactiveSq = maxDist * maxDist;
+            EnemyNetState bestInactive = null;
             foreach (var kv in ByNetId)
             {
                 EnemyNetState st = kv.Value;
-                if (st.Eid == null || st.Eid.dead || st.Eid.enemyType != type) continue;
+                if (st == null || st.Eid == null || st.Eid.dead || st.Eid.enemyType != type) continue;
+                if (!st.IsDynamic && (StablePathId.IsInCheckpointTemplate(st.Eid.transform) || st.Eid.transform.position.x > 8000f)) continue;
                 float dSq = (st.Eid.transform.position - pos).sqrMagnitude;
-                if (dSq < bestSq)
+                if (st.Eid.gameObject.activeInHierarchy)
                 {
-                    bestSq = dSq;
-                    best = st;
+                    if (dSq < bestActiveSq)
+                    {
+                        bestActiveSq = dSq;
+                        bestActive = st;
+                    }
+                }
+                else if (dSq < bestInactiveSq)
+                {
+                    bestInactiveSq = dSq;
+                    bestInactive = st;
                 }
             }
-            return best;
+            return bestActive ?? bestInactive;
         }
 
         private void OnEnemyDamageRequestReceived(byte fromPeer, NetReader r)
@@ -749,19 +1134,16 @@ namespace UltrakillFullMP.Sync.Enemies
         private bool EnsureBaseEnemyReady(EnemyNetState st, bool logIfUnready)
         {
             if (st == null || st.Eid == null) return false;
-            if (StablePathId.IsInCheckpointTemplate(st.Eid.transform)) return false;
+            if (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform)) return false;
 
-            Enemy be = st.BaseEnemy;
-            if (be == null)
-            {
-                be = st.Eid.GetComponent<Enemy>();
-                st.BaseEnemy = be;
-            }
+            Enemy be = ResolveBaseEnemy(st.Eid, st);
             if (be == null) return true;
 
             if (!be.gameObject.activeInHierarchy)
             {
                 WakeEnemy(st.Eid);
+                be = ResolveBaseEnemy(st.Eid, st);
+                if (be == null) return true;
             }
 
             bool eidNull = EnemyEidRef(be) == null;
@@ -774,7 +1156,7 @@ namespace UltrakillFullMP.Sync.Enemies
                 Plugin.Log?.LogWarning($"[EnemySync] Unready Enemy '{st.Eid.name}' (type={st.Eid.enemyType}, id=#{st.NetId}, active={be.gameObject.activeInHierarchy}, enabled={be.enabled}, zombie={be.isZombie}, eidNull={eidNull}, gcNull={be.gc == null}, droneUnready={droneUnready}) — initializing before sync call.");
             }
 
-            if (eidNull && be.gameObject.activeInHierarchy)
+            if (eidNull && be.gameObject.activeInHierarchy && be.enabled)
             {
                 try
                 {
@@ -824,9 +1206,13 @@ namespace UltrakillFullMP.Sync.Enemies
             for (int i = 0; i < _pendingDamageQueue.Count && processed < 8; )
             {
                 PendingDamageRequest req = _pendingDamageQueue[i];
-                bool ready = !ByNetId.TryGetValue(req.NetId, out EnemyNetState st) || st?.Eid == null || st.Eid.dead ||
-                             ((st.BaseEnemy == null || (EnemyEidRef(st.BaseEnemy) != null && (!st.BaseEnemy.isZombie || st.BaseEnemy.gc != null))) && !IsDroneUnready(st.Eid)) ||
-                             (now - req.QueuedAt > 0.35f);
+                bool ready = true;
+                if (ByNetId.TryGetValue(req.NetId, out EnemyNetState st) && st?.Eid != null && !st.Eid.dead)
+                {
+                    Enemy be = ResolveBaseEnemy(st.Eid, st);
+                    ready = ((be == null || (EnemyEidRef(be) != null && (!be.isZombie || be.gc != null))) && !IsDroneUnready(st.Eid)) ||
+                            (now - req.QueuedAt > 0.35f);
+                }
                 if (!ready)
                 {
                     i++;
@@ -841,6 +1227,8 @@ namespace UltrakillFullMP.Sync.Enemies
 
         private void ExecuteOrQueueDamageRequest(PendingDamageRequest req, bool allowDefer)
         {
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
+
             byte fromPeer = req.FromPeer;
             uint netId = req.NetId;
             EnemyType enemyType = req.EnemyType;
@@ -858,7 +1246,8 @@ namespace UltrakillFullMP.Sync.Enemies
             bool splatter = req.Splatter;
 
             // Dead-echo: if Client hit an enemy or unique boss that Host already killed, send immediate EnemyDeath!
-            bool hasLiveExact = ByNetId.TryGetValue(netId, out EnemyNetState exactSt) && exactSt?.Eid != null && !exactSt.Eid.dead && !StablePathId.IsInCheckpointTemplate(exactSt.Eid.transform);
+            bool hasLiveExact = ByNetId.TryGetValue(netId, out EnemyNetState exactSt) && exactSt?.Eid != null && !exactSt.Eid.dead &&
+                                (exactSt.IsDynamic || !StablePathId.IsInCheckpointTemplate(exactSt.Eid.transform));
             if (_deadNetIds.Contains(netId) || (!hasLiveExact && IsUniqueBossType(enemyType) && _deadUniqueBossTypes.Contains(enemyType)))
             {
                 _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
@@ -870,6 +1259,8 @@ namespace UltrakillFullMP.Sync.Enemies
                 return;
             }
 
+            float fallbackDist = IsUniqueBossType(enemyType) ? 35f : 14f;
+            bool matchedByFallback = false;
             EnemyNetState st = null;
             if (!ByNetId.TryGetValue(netId, out st) || st.Eid == null || st.Eid.dead)
             {
@@ -885,37 +1276,60 @@ namespace UltrakillFullMP.Sync.Enemies
                     });
                     return;
                 }
-                st = FindNearestAliveByType(enemyType, clientEnemyPos, 10f);
+                st = FindNearestAliveByType(enemyType, clientEnemyPos, fallbackDist);
+                matchedByFallback = st != null;
             }
-            if (st != null && st.Eid != null && StablePathId.IsInCheckpointTemplate(st.Eid.transform))
+            if (st != null && st.Eid != null && !st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform))
             {
                 PruneAndRescanSceneEnemies();
                 if (!ByNetId.TryGetValue(netId, out st) || st?.Eid == null || st.Eid.dead)
                 {
-                    st = FindNearestAliveByType(enemyType, clientEnemyPos, 10f);
+                    st = FindNearestAliveByType(enemyType, clientEnemyPos, fallbackDist);
+                    matchedByFallback = st != null;
                 }
             }
-            if (st == null || st.Eid == null || st.Eid.dead) return;
+            if (st == null || st.Eid == null || st.Eid.dead)
+            {
+                // If Client keeps shooting a dead ghost whose NetId drifted, reap it immediately when Host confirms a dead corpse nearby and no alive match.
+                if (!IsHeuristicReconcileExcluded(enemyType) && IsPeerInSameSceneAsHost(fromPeer) &&
+                    Time.realtimeSinceStartup - _sceneEnteredAt > 4.0f &&
+                    HasNearbyDeadOfType(enemyType, clientEnemyPos, 16f) && !HasNearbyAliveOfType(enemyType, clientEnemyPos, 25f))
+                {
+                    _session.SendPacket(fromPeer, PacketType.EnemyDeath, DeliveryChannel.ReliableOrdered, w =>
+                    {
+                        w.WriteUInt(netId);
+                        w.WriteBool(false);
+                        w.WriteVector3(Vector3.zero);
+                    });
+                }
+                return;
+            }
+
+            if (matchedByFallback && st.NetId != netId)
+            {
+                SendRebindNetIdToPeer(fromPeer, netId, st.NetId);
+            }
 
             EnemyIdentifier eid = st.Eid;
-            if (StablePathId.IsInCheckpointTemplate(eid.transform)) return;
+            if (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(eid.transform)) return;
             st.LastAttackerPeerId = fromPeer;
             bool wasInactive = !eid.gameObject.activeInHierarchy;
             if (wasInactive)
             {
                 WakeEnemy(eid);
             }
+            Enemy liveBase = ResolveBaseEnemy(eid, st);
             // Let Unity finish Awake()/Start() on freshly woken enemies before calling DeliverDamage (avoids Enemy.GetHurt / Drone.Death NRE)
             if (allowDefer && !instaKill && !splatter &&
-                ((st.BaseEnemy != null && (EnemyEidRef(st.BaseEnemy) == null || (st.BaseEnemy.isZombie && st.BaseEnemy.gc == null))) || IsDroneUnready(eid)))
+                ((liveBase != null && (EnemyEidRef(liveBase) == null || (liveBase.isZombie && liveBase.gc == null))) || IsDroneUnready(eid)))
             {
                 req.NetId = st.NetId;
                 _pendingDamageQueue.Add(req);
                 return;
             }
-            if (!instaKill && !splatter && !EnsureBaseEnemyReady(st, logIfUnready: true))
+            if (!instaKill && !splatter)
             {
-                return;
+                EnsureBaseEnemyReady(st, logIfUnready: true);
             }
 
             Transform hitPart = StablePathId.FindByRelativePath(eid.transform, partPath) ?? eid.transform;
@@ -950,6 +1364,10 @@ namespace UltrakillFullMP.Sync.Enemies
                         eid.DeliverDamage(hitPart.gameObject, force, worldHitPoint, dmg, tryExplode, crit, null, ignoreMult, fromExplosion);
                     }
                 }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.LogWarning($"[EnemySync] DeliverDamage safely caught error on '{eid.name}' (#{st.NetId}): {ex.Message}");
+                }
                 finally
                 {
                     SuppressRemoteBlood = prevSuppress;
@@ -962,7 +1380,7 @@ namespace UltrakillFullMP.Sync.Enemies
             }
 
             _totalConfirmedDamageEvents++;
-            float newHp = ReadEnemyHealth(eid);
+            float newHp = ReadEnemyHealth(st);
             st.LastHp = newHp;
             uint confirmedId = st.NetId;
             bool isDead = eid.dead;
@@ -989,6 +1407,8 @@ namespace UltrakillFullMP.Sync.Enemies
         private void OnEnemyDamageConfirmReceived(byte fromPeer, NetReader r)
         {
             if (_session.IsHost) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
             uint netId = r.ReadUInt();
             float hp = r.ReadFloat();
             bool dead = r.ReadBool();
@@ -999,9 +1419,15 @@ namespace UltrakillFullMP.Sync.Enemies
             _totalConfirmedDamageEvents++;
             if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st.Eid == null)
                 return;
+            if (!st.IsDynamic && (StablePathId.IsInCheckpointTemplate(st.Eid.transform) || st.Eid.transform.position.x > 8000f))
+            {
+                PruneInvalidEntries();
+                return;
+            }
 
-            bool dontDie = st.BaseEnemy != null && st.BaseEnemy.dontDie;
-            ApplyEnemyHpDirect(st.Eid, (dead || dontDie) ? hp : Mathf.Max(hp, 0.01f));
+            Enemy liveBase = ResolveBaseEnemy(st.Eid, st);
+            bool dontDie = liveBase != null && liveBase.dontDie;
+            ApplyEnemyHpDirect(st.Eid, (dead || dontDie) ? hp : Mathf.Max(hp, 0.01f), st);
             st.LastHp = hp;
             if (!dead && !st.Eid.dead && killerPeerId != _session.LocalPlayerId &&
                 (Plugin.ModCfg == null || Plugin.ModCfg.TeammateBlood.Value))
@@ -1022,12 +1448,17 @@ namespace UltrakillFullMP.Sync.Enemies
         private void OnEnemyDeathReceived(byte fromPeer, NetReader r)
         {
             if (_session.IsHost) return;
+            if (MpRuntime.Instance?.Levels != null && MpRuntime.Instance.Levels.IsTransitioningScene) return;
+            MpRuntime.Instance?.FlushPendingCheckpointRoomsIfNeeded();
             uint netId = r.ReadUInt();
             bool exploded = r.ReadBool();
             Vector3 force = r.ReadVector3();
             byte killerPeerId = r.Remaining > 0 ? r.ReadByte() : (byte)255;
             _totalDeathEventsReceived++;
             _deadNetIds.Add(netId);
+            _missingResolveQueue.Remove(netId);
+            _missingFirstSeenAt.Remove(netId);
+            _missingLastReqAt.Remove(netId);
 
             if (!ByNetId.TryGetValue(netId, out EnemyNetState st) || st.Eid == null)
             {
@@ -1057,7 +1488,8 @@ namespace UltrakillFullMP.Sync.Enemies
                     _pendingRemoteDeaths.RemoveAt(i);
                     continue;
                 }
-                bool ready = ((st.BaseEnemy == null || (EnemyEidRef(st.BaseEnemy) != null && (!st.BaseEnemy.isZombie || st.BaseEnemy.gc != null))) && !IsDroneUnready(st.Eid)) ||
+                Enemy liveBase = ResolveBaseEnemy(st.Eid, st);
+                bool ready = ((liveBase == null || (EnemyEidRef(liveBase) != null && (!liveBase.isZombie || liveBase.gc != null))) && !IsDroneUnready(st.Eid)) ||
                              (now - req.QueuedAt > 0.25f);
                 if (!ready)
                 {
@@ -1142,11 +1574,12 @@ namespace UltrakillFullMP.Sync.Enemies
             _deadNetIds.Add(st.NetId);
             if (IsUniqueBossType(st.Eid.enemyType)) _deadUniqueBossTypes.Add(st.Eid.enemyType);
             if (st.Eid.dead) return;
-            if (StablePathId.IsInCheckpointTemplate(st.Eid.transform))
+            if (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform))
             {
                 uint targetId = st.NetId;
                 PruneAndRescanSceneEnemies();
-                if (!ByNetId.TryGetValue(targetId, out st) || st?.Eid == null || st.Eid.dead || StablePathId.IsInCheckpointTemplate(st.Eid.transform))
+                if (!ByNetId.TryGetValue(targetId, out st) || st?.Eid == null || st.Eid.dead ||
+                    (!st.IsDynamic && StablePathId.IsInCheckpointTemplate(st.Eid.transform)))
                     return;
             }
             if (!st.Eid.gameObject.activeInHierarchy)
@@ -1159,7 +1592,8 @@ namespace UltrakillFullMP.Sync.Enemies
                 _deathsAppliedFrame = frame;
                 _deathsAppliedThisFrame = 0;
             }
-            bool unready = (st.BaseEnemy != null && (EnemyEidRef(st.BaseEnemy) == null || (st.BaseEnemy.isZombie && st.BaseEnemy.gc == null))) || IsDroneUnready(st.Eid);
+            Enemy liveBase = ResolveBaseEnemy(st.Eid, st);
+            bool unready = (liveBase != null && (EnemyEidRef(liveBase) == null || (liveBase.isZombie && liveBase.gc == null))) || IsDroneUnready(st.Eid);
             bool overFrameBudget = allowDefer && _deathsAppliedThisFrame >= 4 && _pendingRemoteDeaths.Count < 48;
             if ((allowDefer && unready) || overFrameBudget)
             {
@@ -1173,10 +1607,9 @@ namespace UltrakillFullMP.Sync.Enemies
                 });
                 return;
             }
-            if (!EnsureBaseEnemyReady(st, logIfUnready: true))
-            {
-                return;
-            }
+            EnsureBaseEnemyReady(st, logIfUnready: true);
+            liveBase = ResolveBaseEnemy(st.Eid, st);
+
             _deathsAppliedThisFrame++;
             st.DeadSent = true;
             bool isLocalKiller = killerPeerId == _session.LocalPlayerId;
@@ -1185,17 +1618,23 @@ namespace UltrakillFullMP.Sync.Enemies
             Vector3 deathCenter = GetEnemyBloodCenter(st.Eid);
             using (SyncScope.EnterRemote())
             {
-                ApplyEnemyHpDirect(st.Eid, 0f);
+                ApplyEnemyHpDirect(st.Eid, 0f, st);
                 using (PerfProfiler.EnterExternalGameCall())
                 {
                     bool prevSuppress = SuppressRemoteBlood;
                     if (!spawnBlood) SuppressRemoteBlood = true;
+                    bool deathThrew = false;
                     try
                     {
                         bool doFullExplode = exploded && _deathsAppliedThisFrame <= 2;
                         if (doFullExplode)
                         {
-                            st.Eid.Explode(true);
+                            try { st.Eid.Explode(true); }
+                            catch (Exception ex)
+                            {
+                                deathThrew = true;
+                                Plugin.Log?.LogWarning($"[EnemySync] Explode safely caught error on '{st.Eid.name}': {ex.Message}");
+                            }
                         }
                         if (!st.Eid.dead)
                         {
@@ -1203,7 +1642,12 @@ namespace UltrakillFullMP.Sync.Enemies
                             {
                                 SpawnEnemyBloodBurst(st.Eid, deathCenter, isKill: true, fromExplosion: exploded);
                             }
-                            st.Eid.InstaKill();
+                            try { st.Eid.InstaKill(); }
+                            catch (Exception ex)
+                            {
+                                deathThrew = true;
+                                Plugin.Log?.LogWarning($"[EnemySync] InstaKill safely caught error on '{st.Eid.name}': {ex.Message}");
+                            }
                         }
                     }
                     finally
@@ -1211,29 +1655,153 @@ namespace UltrakillFullMP.Sync.Enemies
                         SuppressRemoteBlood = prevSuppress;
                     }
                     // Ensure component-level death cleanup runs even after Explode(true) already marked eid.dead = true
-                    switch (st.Eid.enemyType)
+                    try
                     {
-                        case EnemyType.Idol:
-                            if (st.Eid.TryGetComponent<Idol>(out Idol idol) && !IdolDeadRef(idol)) idol.Death();
-                            break;
-                        case EnemyType.Deathcatcher:
-                            if (st.Eid.TryGetComponent<Deathcatcher>(out Deathcatcher dc) && !DeathcatcherDeadRef(dc)) dc.Death();
-                            break;
-                        case EnemyType.Geryon:
-                            if (st.Eid.TryGetComponent<Geryon>(out Geryon geryon)) geryon.Death();
-                            break;
-                        case EnemyType.Power:
-                            if (st.Eid.TryGetComponent<Power>(out Power power)) power.Death();
-                            break;
-                        case EnemyType.MirrorReaper:
-                            if (st.Eid.TryGetComponent<MirrorReaper>(out MirrorReaper mr)) mr.Death();
-                            break;
+                        switch (st.Eid.enemyType)
+                        {
+                            case EnemyType.Idol:
+                                if (st.Eid.TryGetComponent<Idol>(out Idol idol) && !IdolDeadRef(idol)) idol.Death();
+                                break;
+                            case EnemyType.Deathcatcher:
+                                if (st.Eid.TryGetComponent<Deathcatcher>(out Deathcatcher dc) && !DeathcatcherDeadRef(dc)) dc.Death();
+                                break;
+                            case EnemyType.Geryon:
+                                if (st.Eid.TryGetComponent<Geryon>(out Geryon geryon)) geryon.Death();
+                                break;
+                            case EnemyType.Power:
+                                if (st.Eid.TryGetComponent<Power>(out Power power)) power.Death();
+                                break;
+                            case EnemyType.MirrorReaper:
+                                if (st.Eid.TryGetComponent<MirrorReaper>(out MirrorReaper mr)) mr.Death();
+                                break;
+                        }
                     }
-                    if (st.BaseEnemy != null && !st.BaseEnemy.limp)
+                    catch (Exception ex)
                     {
-                        st.BaseEnemy.GoLimp(exploded);
+                        deathThrew = true;
+                        Plugin.Log?.LogWarning($"[EnemySync] Component death safely caught error on '{st.Eid.name}': {ex.Message}");
+                    }
+                    if (liveBase != null && !liveBase.limp)
+                    {
+                        try { liveBase.GoLimp(exploded); }
+                        catch (Exception ex)
+                        {
+                            deathThrew = true;
+                            Plugin.Log?.LogWarning($"[EnemySync] GoLimp safely caught error on '{st.Eid.name}': {ex.Message}");
+                        }
+                    }
+
+                    // Fallback if a legacy/uninitialized custom enemy threw mid-death (e.g. Streetcleaner.OnGoLimp NRE):
+                    // guarantee dead flag, EnemyTracker removal, wave death count, and clean hide so it never softlocks!
+                    if (st.Eid != null && (!st.Eid.dead || deathThrew))
+                    {
+                        bool wasDead = st.Eid.dead;
+                        st.Eid.dead = true;
+                        st.Eid.health = 0f;
+                        if (liveBase != null)
+                        {
+                            liveBase.health = 0f;
+                            liveBase.limp = true;
+                        }
+                        try { MonoSingleton<EnemyTracker>.Instance?.RemoveEnemy(st.Eid); } catch { }
+                        if (!wasDead)
+                        {
+                            try
+                            {
+                                if (liveBase != null) liveBase.CountDeath();
+                                else st.Eid.GetComponentInParent<ActivateNextWave>()?.AddDeadEnemy();
+                            }
+                            catch { }
+                        }
+                        if (deathThrew && st.Eid.gameObject != null && st.Eid.gameObject.activeSelf)
+                        {
+                            st.Eid.gameObject.SetActive(false);
+                        }
                     }
                 }
+            }
+        }
+
+        public static Enemy ResolveBaseEnemy(EnemyIdentifier eid, EnemyNetState st = null)
+        {
+            if (eid == null) return null;
+            // Always prefer EnemyIdentifier's own live references first: AngryLevelLoader's V6LegacyEnemyPatches
+            // adds a brand-new Enemy component on EnemyIdentifier.Awake, assigns eid.machine/statue/zombie/spider/drone,
+            // and disables (without destroying) the old Machine/Statue/Zombie subclass!
+            Enemy live = null;
+            try
+            {
+                if (eid.enemyType == EnemyType.MaliciousFace)
+                {
+                    if (eid.spider != null && eid.spider.spider != null) live = eid.spider.spider;
+                }
+                else if (eid.enemyType == EnemyType.Drone || eid.enemyType == EnemyType.Virtue || eid.enemyType == EnemyType.Providence)
+                {
+                    if (eid.drone != null && eid.drone.Enemy != null) live = eid.drone.Enemy;
+                }
+                else
+                {
+                    switch (eid.enemyClass)
+                    {
+                        case EnemyClass.Husk: live = eid.zombie; break;
+                        case EnemyClass.Machine: live = eid.machine; break;
+                        case EnemyClass.Demon: live = eid.statue; break;
+                    }
+                    if (live == null)
+                    {
+                        live = eid.machine != null ? eid.machine : (eid.statue != null ? eid.statue : eid.zombie);
+                    }
+                }
+
+                if (live == null)
+                {
+                    if (st != null && st.BaseEnemy != null && st.BaseEnemy.enabled)
+                    {
+                        live = st.BaseEnemy;
+                    }
+                    else if (eid.TryGetComponent<Enemy>(out Enemy comp) && comp != null)
+                    {
+                        if (comp.enabled)
+                        {
+                            live = comp;
+                        }
+                        else
+                        {
+                            Enemy[] all = eid.GetComponents<Enemy>();
+                            for (int i = 0; i < all.Length; i++)
+                            {
+                                if (all[i] != null && all[i].enabled) { live = all[i]; break; }
+                            }
+                            if (live == null) live = comp;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            if (st != null && live != null && st.BaseEnemy != live)
+            {
+                st.BaseEnemy = live;
+            }
+            return live;
+        }
+
+        public void RefreshEnemyReferences(EnemyIdentifier eid)
+        {
+            if (eid == null || Combat.PvpSyncManager.IsPvpTarget(eid)) return;
+            if (StablePathId.IsInCheckpointTemplate(eid.transform)) return;
+            EnemyNetState st = RegisterOrGetEnemy(eid);
+            if (st == null) return;
+            ResolveBaseEnemy(eid, st);
+            if (st.Enrageable == null) st.Enrageable = eid.GetComponent<IEnrage>();
+            if (st.Agent == null) st.Agent = eid.GetComponent<NavMeshAgent>();
+            if (st.Rb == null) st.Rb = eid.GetComponent<Rigidbody>();
+            if (st.Anim == null) st.Anim = eid.GetComponentInChildren<Animator>();
+            if (!st.IsBoss && (eid.isBoss || eid.GetComponent<BossHealthBar>() != null))
+                st.IsBoss = true;
+            if (_session.IsClient && !st.IsDynamic && !eid.dead && eid.gameObject.activeInHierarchy && _deadNetIds.Contains(st.NetId))
+            {
+                ApplyRemoteDeath(st, false, Vector3.zero);
             }
         }
 
@@ -1272,15 +1840,11 @@ namespace UltrakillFullMP.Sync.Enemies
             EnemyIdentifier eid = st.Eid;
             try
             {
-                if (eid.enemyType == EnemyType.MaliciousFace && eid.spider != null && eid.spider.spider != null)
-                    return eid.spider.spider.health;
-                if (eid.drone != null && eid.drone.Enemy != null)
-                    return eid.drone.Enemy.health;
-                if (st.BaseEnemy != null)
-                    return st.BaseEnemy.health;
+                Enemy live = ResolveBaseEnemy(eid, st);
+                if (live != null) return live.health;
             }
             catch { }
-            return ReadEnemyHealth(eid);
+            return eid.health;
         }
 
         public static float ReadEnemyHealth(EnemyIdentifier eid)
@@ -1288,27 +1852,24 @@ namespace UltrakillFullMP.Sync.Enemies
             if (eid == null) return 0f;
             try
             {
-                if (eid.enemyType == EnemyType.MaliciousFace && eid.spider != null && eid.spider.spider != null)
-                    return eid.spider.spider.health;
-                if (eid.drone != null && eid.drone.Enemy != null)
-                    return eid.drone.Enemy.health;
-                if (eid.TryGetComponent<Enemy>(out Enemy e))
-                    return e.health;
+                Enemy live = ResolveBaseEnemy(eid, null);
+                if (live != null) return live.health;
             }
             catch { }
             return eid.health;
         }
 
-        public static void ApplyEnemyHpDirect(EnemyIdentifier eid, float hp)
+        public static void ApplyEnemyHpDirect(EnemyIdentifier eid, float hp, EnemyNetState st = null)
         {
             if (eid == null) return;
             eid.health = hp;
             try
             {
-                if (eid.TryGetComponent<Enemy>(out Enemy e))
-                {
-                    e.health = hp;
-                }
+                Enemy live = ResolveBaseEnemy(eid, st);
+                if (live != null) live.health = hp;
+                if (eid.machine != null) eid.machine.health = hp;
+                if (eid.statue != null) eid.statue.health = hp;
+                if (eid.zombie != null) eid.zombie.health = hp;
                 if (eid.enemyType == EnemyType.MaliciousFace && eid.spider != null && eid.spider.spider != null)
                 {
                     eid.spider.spider.health = hp;
