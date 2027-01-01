@@ -33,7 +33,7 @@
 3. Pick any custom level in AngryLevelLoader.
 
 ## Socials
-[Telegram](https://t.me/firenet_ultrakill)
+[Telegram Сhannel](https://t.me/firenet_ultrakill)
 
 
 > This mod is still in development and was made by AI.
