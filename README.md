@@ -32,6 +32,11 @@
 2. Create or join a lobby as usual.
 3. Pick any custom level in AngryLevelLoader.
 
+## Socials
+[![Telegram](https://shields.io)](https://t.me/firenet_ultrakill)
+
+
 > This mod is still in development and was made by AI.
 > Found a bug? Feel free to open an issue!
+
 
